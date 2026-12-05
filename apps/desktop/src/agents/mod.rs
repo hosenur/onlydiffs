@@ -42,9 +42,13 @@ pub struct LineReference {
     /// `removed`, because a removed line has no number in the new file.
     /// `None` refers to the whole file.
     pub line: Option<u32>,
+    /// The last line of a selection across several lines, counted like `line`.
+    pub end: Option<u32>,
     pub removed: bool,
     /// The line as shown.
     pub text: String,
+    /// The exact text selected, when the reference is a selection rather than a clicked line.
+    pub excerpt: Option<String>,
 }
 
 impl LineReference {
@@ -53,8 +57,10 @@ impl LineReference {
         Self {
             path: path.into(),
             line: None,
+            end: None,
             removed: false,
             text: String::new(),
+            excerpt: None,
         }
     }
 
@@ -79,7 +85,10 @@ impl LineReference {
         let Some(line) = self.line else {
             return path;
         };
-        let at = format!("{path}:{line}");
+        let at = match self.end.filter(|end| *end != line) {
+            Some(end) => format!("{path}:{line}-{end}"),
+            None => format!("{path}:{line}"),
+        };
         if self.removed {
             format!("{at} (removed)")
         } else {
@@ -94,21 +103,39 @@ impl LineReference {
 ///
 /// `base` is the repository's root, given when the session works somewhere
 /// else, so the path arrives in full.
-pub fn compose_message(reference: &LineReference, said: &str, base: Option<&Path>) -> String {
+///
+/// Several references lead the message together. A selection is quoted exactly, since part
+/// of a line, or a run of lines, is what it points at.
+pub fn compose_message(references: &[LineReference], said: &str, base: Option<&Path>) -> String {
     let said = said.trim();
-    let label = reference.label_in(base);
-    let mut message = if said.is_empty() {
-        label
-    } else {
-        format!("{label} {said}")
-    };
-    if let (true, Some(line)) = (reference.removed, reference.line) {
-        let text = reference.text.trim();
-        message.push_str(&format!(
-            "\n\nThe line was removed in this change. {} is its number in the version before, and it read:\n    {}",
-            line,
-            if text.is_empty() { "(an empty line)" } else { text }
-        ));
+    let labels: Vec<String> = references.iter().map(|reference| reference.label_in(base)).collect();
+    let mut message = labels.join(" ");
+    if !said.is_empty() {
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(said);
+    }
+    for (reference, label) in references.iter().zip(&labels) {
+        match (&reference.excerpt, reference.removed, reference.line) {
+            (Some(excerpt), removed, Some(_)) => {
+                let quoted: Vec<String> = excerpt.lines().map(|line| format!("    {line}")).collect();
+                message.push_str(&format!(
+                    "\n\nSelected in {label}{}:\n{}",
+                    if removed { ", removed in this change, numbered in the version before" } else { "" },
+                    quoted.join("\n")
+                ));
+            }
+            (None, true, Some(line)) => {
+                let text = reference.text.trim();
+                message.push_str(&format!(
+                    "\n\nThe line was removed in this change. {} is its number in the version before, and it read:\n    {}",
+                    line,
+                    if text.is_empty() { "(an empty line)" } else { text }
+                ));
+            }
+            _ => {}
+        }
     }
     message
 }
@@ -386,9 +413,25 @@ mod tests {
         LineReference {
             path: "src/math.rs".into(),
             line: Some(6),
+            end: None,
             removed,
             text: "    a * b".into(),
+            excerpt: None,
         }
+    }
+
+    #[test]
+    fn several_references_and_a_selection() {
+        let selection = LineReference {
+            line: Some(6),
+            end: Some(7),
+            excerpt: Some("a * b\n    + c".into()),
+            ..reference(false)
+        };
+        assert_eq!(
+            compose_message(&[LineReference::file("README.md"), selection], "why?", None),
+            "README.md src/math.rs:6-7 why?\n\nSelected in src/math.rs:6-7:\n    a * b\n        + c"
+        );
     }
 
     #[test]
@@ -405,7 +448,7 @@ mod tests {
     #[test]
     fn a_message_leads_with_the_reference() {
         assert_eq!(
-            compose_message(&reference(false), "  should this saturate? ", None),
+            compose_message(&[reference(false)], "  should this saturate? ", None),
             "src/math.rs:6 should this saturate?"
         );
     }
@@ -413,7 +456,7 @@ mod tests {
     #[test]
     fn a_bare_reference_is_still_a_message() {
         assert_eq!(
-            compose_message(&reference(false), "", None),
+            compose_message(&[reference(false)], "", None),
             "src/math.rs:6"
         );
     }
@@ -421,7 +464,7 @@ mod tests {
     #[test]
     fn a_session_in_another_folder_gets_the_full_path() {
         assert_eq!(
-            compose_message(&reference(false), "why?", Some(Path::new("/Users/me/repo"))),
+            compose_message(&[reference(false)], "why?", Some(Path::new("/Users/me/repo"))),
             "/Users/me/repo/src/math.rs:6 why?"
         );
     }
@@ -429,12 +472,12 @@ mod tests {
     #[test]
     fn a_whole_file_is_referred_to_by_its_path() {
         assert_eq!(
-            compose_message(&LineReference::file("src/math.rs"), "review this", None),
+            compose_message(&[LineReference::file("src/math.rs")], "review this", None),
             "src/math.rs review this"
         );
         assert_eq!(
             compose_message(
-                &LineReference::file("src/math.rs"),
+                &[LineReference::file("src/math.rs")],
                 "",
                 Some(Path::new("/r"))
             ),
@@ -445,7 +488,7 @@ mod tests {
     #[test]
     fn a_removed_line_is_quoted() {
         assert_eq!(
-            compose_message(&reference(true), "why?", None),
+            compose_message(&[reference(true)], "why?", None),
             "src/math.rs:6 (removed) why?\n\nThe line was removed in this change. 6 is its number in the version before, and it read:\n    a * b"
         );
     }

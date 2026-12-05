@@ -195,11 +195,12 @@ impl State {
 
     fn load_pane(&self, tab: &mut DiffPane) {
         let Some(repo) = &self.repo else { return };
-        let Some(file) = repo.files.iter().find(|file| file.id == tab.file_id).cloned() else {
+        let Some(file) = crate::accept::follow(&repo.files, &tab.file_id, &tab.path).cloned() else {
             tab.gone = true;
             return;
         };
         tab.gone = false;
+        tab.file_id = file.id.clone();
         tab.path = file.path.clone();
         tab.loads.request((repo.repo_path.clone(), file), |(root, file)| {
             review::load_patch(Path::new(&root), &file)

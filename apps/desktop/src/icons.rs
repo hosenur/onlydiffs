@@ -2,9 +2,11 @@
 
 use rune::Icon;
 
-pub static FOLDER: Icon = Icon::svg(
-    "nucleo/cube",
-    r#"<svg viewBox="0 0 18 18"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><polyline points="14.983 5.53 9 9 3.017 5.53"/><line x1="9" y1="15.938" x2="9" y2="9"/><path d="M7.997,2.332L3.747,4.797c-.617,.358-.997,1.017-.997,1.73v4.946c0,.713,.38,1.372,.997,1.73l4.25,2.465c.621,.36,1.386,.36,2.007,0l4.25-2.465c.617-.358,.997-1.017,.997-1.73V6.527c0-.713-.38-1.372-.997-1.73l-4.25-2.465c-.621-.36-1.386-.36-2.007,0Z"/></g></svg>"#,
+/// The project, left of its name in the sidebar header: an outlined box with its right face
+/// tinted.
+pub static PROJECT: Icon = Icon::svg(
+    "nucleo/box-3d",
+    r##"<svg viewBox="0 0 24 24"><g fill="none"><path d="M12 23V11L22 6V18L12 23Z" fill="currentColor" fill-opacity="0.3"/><path d="M12 11V23" stroke="currentColor"/><path d="M22 6L12 11L2 6" stroke="currentColor"/><path d="M21.4472 5.72361L12.6708 1.33541C12.2485 1.12426 11.7515 1.12426 11.3292 1.33541L2.55279 5.72361C2.214 5.893 2 6.23926 2 6.61803V17.382C2 17.7607 2.214 18.107 2.55279 18.2764L11.3292 22.6646C11.7515 22.8757 12.2485 22.8757 12.6708 22.6646L21.4472 18.2764C21.786 18.107 22 17.7607 22 17.382V6.61803C22 6.23926 21.786 5.893 21.4472 5.72361Z" stroke="currentColor"/></g></svg>"##,
 );
 
 pub static BRANCH: Icon = Icon::svg(

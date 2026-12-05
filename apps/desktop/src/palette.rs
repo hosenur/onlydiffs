@@ -16,6 +16,7 @@ pub enum Command {
     Refresh,
     Settings,
     CheckForUpdates,
+    Commit,
     RestartToUpdate,
     AllProjects,
     OpenFile(usize),
@@ -92,6 +93,9 @@ pub fn items(s: &State) -> Vec<Item> {
             .hint("⌘,")
             .also("preferences diff layout unified split side by side"),
     );
+    if s.repo.as_ref().is_some_and(|repo| !repo.files.is_empty()) && !s.home {
+        items.insert(0, Item::new("Git", "Commit all changes", Command::Commit).also("save message agent"));
+    }
     if let crate::update::Status::Updated { version } = &s.update {
         items.insert(
             0,
@@ -153,9 +157,13 @@ impl State {
             .palette_rows()
             .get(index)
             .is_some_and(|item| item.command == Command::RestartToUpdate);
+        let commit = self.palette_rows().get(index).is_some_and(|item| item.command == Command::Commit);
         if restart {
             self.palette = None;
             tx.relaunch();
+        } else if commit {
+            self.palette = None;
+            self.commit(tx);
         } else {
             self.run_palette(index);
         }
@@ -171,6 +179,8 @@ impl State {
             Command::Refresh => self.refresh(),
             Command::Settings => self.open_settings(),
             Command::CheckForUpdates => self.updater.check(true),
+            // Needs the window's Tx; `run_palette_tx` handles it.
+            Command::Commit => {}
             // Needs the window's Tx; `run_palette_tx` handles it.
             Command::RestartToUpdate => {}
             Command::AllProjects => self.projects(),

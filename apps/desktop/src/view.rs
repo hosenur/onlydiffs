@@ -135,6 +135,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .child(screen)
         .children(s.palette.as_ref().map(|open| command_palette(s, open, Palette::of(s))))
+        .children(s.commit_dialog.as_ref().map(|dialog| commit_dialog(s, dialog, Palette::of(s))))
 }
 
 fn screen(s: &State, cx: &mut Cx<State>) -> El {
@@ -169,6 +170,8 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
                     .truncate_middle(),
             )
             .child(claude_status(s, p))
+            .children(commit_note(s, p))
+            .children((!repo.files.is_empty()).then(|| commit_button(s, p)))
             .child(button(
                 "refresh",
                 "Refresh",
@@ -240,7 +243,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
                         .gap(5.0)
                         .center_y()
                         .child(
-                            icon(&crate::icons::FOLDER, 14.0)
+                            icon(&crate::icons::PROJECT, 14.0)
                                 .color(p.text)
                                 .a11y_hidden(),
                         )
@@ -347,11 +350,12 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         Some(file) => review_panel(p)
             .child(
                 pane_header(file.path.clone(), p)
+                    .child(accept_button(s, file, p))
                     .children((!s.panes.is_empty()).then(|| zoom_button(s, crate::panes::MAIN, p))),
             )
             .child(el().w_full().h(1.0).fill(p.border))
             .child(diff(s, Shown::Main(file), p))
-            .children(s.reference.as_ref().map(|reference| composer(s, reference, p))),
+            .children((!s.references.is_empty()).then(|| composer(s, p))),
         None => review_panel(p).child(message(
             "Working tree clean",
             "Staged, unstaged, and untracked files appear here when they change.",
@@ -695,7 +699,7 @@ fn shown_patch<'a>(s: &'a State, shown: Shown) -> Option<(&'a Option<Result<Patc
 const BOTTOM_CORNERS: [f32; 4] = [0.0, 0.0, PANEL_RADIUS - 1.0, PANEL_RADIUS - 1.0];
 
 fn diff(s: &State, shown: Shown, p: Palette) -> El {
-    let round_bottom = !matches!(shown, Shown::Main(_)) || s.reference.is_none();
+    let round_bottom = !matches!(shown, Shown::Main(_)) || s.references.is_empty();
     let Some((patch, _, prefix, generation)) = shown_patch(s, shown) else {
         return el();
     };
@@ -751,7 +755,7 @@ fn diff(s: &State, shown: Shown, p: Palette) -> El {
                 };
                 let at = Target {
                     path,
-                    current: s.reference.as_ref(),
+                    current: &s.references,
                     patch,
                 };
                 if split {
@@ -777,6 +781,19 @@ fn diff(s: &State, shown: Shown, p: Palette) -> El {
                 }
             },
         );
+    // Code text is selectable: a drag picks part of a line, or a run of lines, and adds it to
+    // the composer as a chip once the press lets go. A click still refers to the whole line.
+    let rows = rows.selection_group(true).on_selection_change(move |s: &mut State, change, _| {
+        if change.dragging() {
+            return;
+        }
+        let (Some(selection), Some(range)) = (change.selection(), change.virtual_document_selection()) else {
+            return;
+        };
+        // The path starts at the line's own row, keyed `line/<label>/<left side>` (escaped).
+        let left = range.start().child_path().split('/').next().is_some_and(|row| row.ends_with("%2Ftrue"));
+        s.reference_selection(pane, range.start().row_index(), range.end().row_index(), left, selection.text());
+    });
     col()
         .key(format!("{prefix}diff/{id}/{split}"))
         .w_full()
@@ -810,7 +827,8 @@ fn fold(hidden: u32, p: Palette) -> El {
 #[derive(Clone, Copy)]
 struct Target<'a> {
     path: &'a str,
-    current: Option<&'a LineReference>,
+    /// What the composer holds; lines inside any of it are lit.
+    current: &'a [LineReference],
     patch: &'a Text,
 }
 
@@ -825,9 +843,19 @@ fn reference_for(value: &Line, path: &str) -> Option<LineReference> {
     Some(LineReference {
         path: path.to_owned(),
         line: Some(line),
+        end: None,
         removed,
         text: value.text.clone(),
+        excerpt: None,
     })
+}
+
+/// Whether `reference` takes in the line `clicked` refers to.
+fn covers(reference: &LineReference, clicked: &LineReference) -> bool {
+    let (Some(first), Some(line)) = (reference.line, clicked.line) else { return false };
+    reference.path == clicked.path
+        && reference.removed == clicked.removed
+        && (first..=reference.end.unwrap_or(first)).contains(&line)
 }
 
 fn line(value: Option<&Line>, left_side: bool, at: Target, p: Palette) -> El {
@@ -837,7 +865,9 @@ fn line(value: Option<&Line>, left_side: bool, at: Target, p: Palette) -> El {
         return el().h(ROW_HEIGHT).min_w(0.0).px(6.0).fill(p.surface);
     };
     let reference = reference_for(value, at.path);
-    let current = reference.is_some() && reference.as_ref() == at.current;
+    let current = reference
+        .as_ref()
+        .is_some_and(|reference| at.current.iter().any(|held| covers(held, reference)));
     let (mark, foreground, background) = match value.kind {
         RowKind::Added => ("+", p.added, p.added_bg),
         RowKind::Removed => ("−", p.removed, p.removed_bg),
@@ -886,7 +916,7 @@ fn tone_color(ready: bool, any: bool, p: Palette) -> Color {
     }
 }
 
-fn session_name(choice: &SessionChoice) -> String {
+pub fn session_name(choice: &SessionChoice) -> String {
     choice
         .tie
         .title
@@ -957,7 +987,7 @@ fn label_text(value: String, color: Color) -> El {
     label(value, color)
 }
 
-fn composer(s: &State, reference: &LineReference, p: Palette) -> El {
+fn composer(s: &State, p: Palette) -> El {
     let ready = s.ready_sessions();
     let target = s.target();
     let chips = (ready.len() > 1).then(|| {
@@ -1011,7 +1041,7 @@ fn composer(s: &State, reference: &LineReference, p: Palette) -> El {
         .on_press(State::send);
     let input = text_input(&s.draft, type_::LABEL)
         .key("composer-input")
-        .label(format!("Message about {}", reference.label()))
+        .label("Message about the referenced code")
         .placeholder("Ask Claude about this line…", p.muted)
         .color(p.text)
         .caret(p.text, p.selection)
@@ -1030,19 +1060,9 @@ fn composer(s: &State, reference: &LineReference, p: Palette) -> El {
         Ok(to) => label(format!("Sent to {to}"), p.added).key("sent"),
         Err(error) => label(error.clone(), p.removed).key("send-error").truncate(),
     });
-    let close = el()
-        .key("close-composer")
-        .role("button")
-        .label("Close the composer")
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(1.0, 1.0, p.accent)
-        .size(20.0, 20.0)
-        .radius(4.0)
-        .center()
-        .hover(p.hover)
-        .child(label("×".to_owned(), p.muted))
-        .on_press(State::close_composer);
+    let references = row().key("composer-chips").w_full().gap(4.0).wrap().children(
+        s.references.iter().enumerate().map(|(index, reference)| reference_chip(index, reference, p)),
+    );
     col()
         .key("composer")
         .clip_corners(BOTTOM_CORNERS)
@@ -1058,16 +1078,8 @@ fn composer(s: &State, reference: &LineReference, p: Palette) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(
-                    text(reference.label())
-                        .font(SMALL.mono())
-                        .color(p.accent)
-                        .min_w(0.0)
-                        .truncate_middle(),
-                )
-                .child(el().grow(1.0))
-                .children(chips)
-                .child(close),
+                .child(references.grow(1.0).min_w(0.0))
+                .children(chips),
         )
         .child(row().w_full().gap(5.0).child(input).child(send))
         .children(note)
@@ -1109,6 +1121,8 @@ fn code(value: &Line, patch: &Text, p: Palette) -> El {
     rich(shown, spans)
         .font(CODE)
         .color(p.text)
+        .selectable(true)
+        .selection_color(p.selection)
         .grow(1.0)
         .min_w(0.0)
         .truncate()
@@ -1256,6 +1270,13 @@ fn extra_pane(s: &State, index: usize, p: Palette) -> El {
         .border(1.0, if focused { p.focus } else { p.border })
         .child(
             pane_header(pane.path.clone(), p)
+                .children(
+                    s.repo
+                        .as_ref()
+                        .and_then(|repo| repo.files.iter().find(|file| file.id == pane.file_id))
+                        .filter(|_| !pane.gone)
+                        .map(|file| accept_button(s, file, p)),
+                )
                 .child(zoom_button(s, id, p))
                 .child(close),
         )
@@ -1474,4 +1495,205 @@ fn update_status(s: &State, p: Palette) -> Option<El> {
             .child(label("Restart to Update", p.on_accent))
             .on_press_tx(|_: &mut State, tx| tx.relaunch()),
     })
+}
+
+/// Commit: asks the connected Claude session to commit everything, or opens the dialog.
+fn commit_button(s: &State, p: Palette) -> El {
+    let help = match s.target() {
+        Some(target) => format!("Ask {} to commit all changes with a meaningful message", session_name(target)),
+        None if s.ready_sessions().len() > 1 => "Choose which Claude session commits, or write the message yourself".into(),
+        None => "Commit all changes with a message you write".into(),
+    };
+    el().key("commit")
+        .role("button")
+        .label("Commit")
+        .help(help)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(10.0)
+        .radius(4.0)
+        .center()
+        .fill(p.accent)
+        .hover(p.accent_hover)
+        .child(label(if s.committing { "Committing…" } else { "Commit" }, p.on_accent))
+        .on_press_tx(|s: &mut State, tx| s.commit(tx))
+}
+
+/// What the last commit did, for a few seconds.
+fn commit_note(s: &State, p: Palette) -> Option<El> {
+    use crate::commit::Outcome;
+    let (outcome, _) = s.commit_note.as_ref()?;
+    Some(match outcome {
+        Ok(Outcome::Asked(to)) => label(format!("Asked {to} to commit"), p.added).key("commit-note"),
+        Ok(Outcome::Sent(to)) => label(format!("Sent to {to}"), p.added).key("commit-note"),
+        Ok(Outcome::Committed { hash, subject }) => {
+            label(format!("Committed {hash} · {subject}"), p.added).key("commit-note").max_w(280.0).truncate()
+        }
+        Err(error) => label(error.clone(), p.removed).key("commit-note").help(error.clone()).max_w(280.0).truncate(),
+    })
+}
+
+/// The commit message dialog, for when no agent writes it.
+fn commit_dialog(s: &State, dialog: &crate::commit::Dialog, p: Palette) -> El {
+    let explain = dialog
+        .reason
+        .clone()
+        .unwrap_or_else(|| "No Claude session is connected, so write the message yourself.".into());
+    let input = text_input(&dialog.message, type_::LABEL)
+        .key("commit-message")
+        .label("Commit message")
+        .placeholder("What changed, and why", p.muted)
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .focus_ring(1.0, 1.0, p.accent)
+        .autofocus()
+        .w_full()
+        .min_h(64.0)
+        .max_h(160.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(4.0)
+        .fill(p.input)
+        .on_edit(|s: &mut State| &mut s.commit_dialog.as_mut().expect("the dialog is open").message)
+        .on_submit(|s: &mut State, _| s.commit_with_message());
+    let ready = !dialog.message.text.trim().is_empty() && !s.committing;
+    let commit = el()
+        .key("commit-confirm")
+        .role("button")
+        .label("Commit all changes")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(12.0)
+        .radius(4.0)
+        .center()
+        .fill(if ready { p.accent } else { p.selected })
+        .hover(if ready { p.accent_hover } else { p.selected })
+        .child(label(if s.committing { "Committing…" } else { "Commit" }, if ready { p.on_accent } else { p.muted }))
+        .on_press(State::commit_with_message);
+    let panel = col()
+        .key("commit-dialog")
+        .role("dialog")
+        .label("Commit all changes")
+        .w(460.0)
+        .px(14.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(PANEL_RADIUS)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .modal(true, State::close_commit_dialog)
+        .child(text("Commit all changes").font(type_::LABEL).color(p.text))
+        .child(label(explain, p.muted).wrap())
+        .child(input)
+        .children(dialog.error.clone().map(|error| label(error, p.removed).key("commit-error").wrap()))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().grow(1.0))
+                .child(button("commit-cancel", "Cancel", ButtonStyle::Plain, p, State::close_commit_dialog))
+                .child(commit),
+        );
+    col()
+        .key("commit-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(120.0)
+        .fill(hex("#00000066").expect("a valid scrim colour"))
+        .child(panel)
+}
+
+/// Accept, at the right of a file's title bar: stages the file. On a staged file it reads
+/// Accepted and takes it back out.
+fn accept_button(s: &State, file: &onlydiffs_core::contract::FileChange, p: Palette) -> El {
+    let id = file.id.clone();
+    let busy = s.accepting.as_deref() == Some(file.id.as_str());
+    let (title, help) = if file.staged {
+        ("Accepted", format!("{} is staged. Press to take it back out.", file.path))
+    } else {
+        ("Accept", format!("Mark {} reviewed and stage it", file.path))
+    };
+    let mut button = row()
+        .key(format!("accept/{}", file.id))
+        .role("button")
+        .label(format!("{title} {}", file.path))
+        .help(help)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(22.0)
+        .px(8.0)
+        .gap(4.0)
+        .radius(4.0)
+        .center()
+        .on_press(move |s: &mut State| s.toggle_accept(&id));
+    button = if file.staged {
+        button
+            .border(1.0, p.border)
+            .hover(p.hover)
+            .child(label("✓", p.added))
+            .child(label(title, p.muted))
+    } else {
+        button
+            .fill(p.accent)
+            .hover(p.accent_hover)
+            .child(label(if busy { "Accepting…" } else { title }, p.on_accent))
+    };
+    button
+}
+
+/// One reference in the composer: what it points at, and a × that takes just it off.
+fn reference_chip(index: usize, reference: &LineReference, p: Palette) -> El {
+    let name = reference.label();
+    let shown = match &reference.excerpt {
+        Some(excerpt) => {
+            let first = excerpt.lines().next().unwrap_or_default().trim();
+            let short: String = first.chars().take(24).collect();
+            let more = first.chars().count() > 24 || excerpt.lines().count() > 1;
+            format!("{name} “{short}{}”", if more { "…" } else { "" })
+        }
+        None => name.clone(),
+    };
+    row()
+        .key(format!("chip/{index}"))
+        .role("group")
+        .label(shown.clone())
+        .help(reference.excerpt.clone().unwrap_or_else(|| name.clone()))
+        .h(22.0)
+        .pl(7.0)
+        .pr(2.0)
+        .gap(3.0)
+        .center_y()
+        .radius(4.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(
+            text(crate::file_icon::for_path(&reference.path))
+                .font(FILE_ICON)
+                .color(p.accent)
+                .w(12.0)
+                .a11y_hidden(),
+        )
+        .child(text(shown).font(SMALL.mono()).color(p.text).max_w(260.0).truncate_middle())
+        .child(
+            el().key(format!("chip-remove/{index}"))
+                .role("button")
+                .label(format!("Remove {name}"))
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.0, 1.0, p.accent)
+                .size(18.0, 18.0)
+                .radius(3.0)
+                .center()
+                .hover(p.hover)
+                .child(label("×", p.muted))
+                .on_press(move |s: &mut State| s.remove_reference(index)),
+        )
 }

@@ -14,6 +14,9 @@ mod projects;
 mod review;
 mod settings;
 mod themes;
+mod commit;
+mod accept;
+mod selection;
 mod update;
 #[allow(dead_code)]
 mod syntax;
@@ -77,8 +80,8 @@ struct State {
     /// Re-reads of the open folder, tagged with the root they read.
     reloads: Arc<Latest<(String, Result<RepoDiff, String>)>>,
     patches: Latest<(u64, Result<Patch, String>)>,
-    /// The line the composer is about; `None` keeps it closed.
-    reference: Option<LineReference>,
+    /// What the composer's message is about, one chip each; empty keeps it closed.
+    references: Vec<LineReference>,
     draft: TextEdit,
     /// Claude sessions found for the open project; `None` until the first check lands.
     sessions: Option<Vec<SessionChoice>>,
@@ -91,6 +94,16 @@ struct State {
     sends: Latest<Result<String, String>>,
     /// What the last send did, shown under the composer.
     sent: Option<Result<String, String>>,
+    /// A send went through: the window clears the text selection on its next poll.
+    clear_selection: bool,
+    /// The file row being accepted (or un-accepted), and the git call doing it.
+    accepting: Option<String>,
+    accepts: Latest<Result<(), String>>,
+    /// Commit: the dialog when no agent takes it, the attempt in flight, and its outcome.
+    commit_dialog: Option<commit::Dialog>,
+    committing: bool,
+    commit_jobs: Latest<commit::Done>,
+    commit_note: Option<(Result<commit::Outcome, String>, std::time::Instant)>,
     /// Keeps the app current; `update` is its status as of the last poll.
     updater: Arc<update::Updater>,
     update: update::Status,
@@ -174,7 +187,7 @@ impl State {
             repo_watcher: RepoWatcher::new(),
             reloads: Arc::new(Latest::default()),
             patches: Latest::default(),
-            reference: None,
+            references: Vec::new(),
             draft: TextEdit::new(""),
             sessions: None,
             chosen: None,
@@ -183,7 +196,14 @@ impl State {
             sending: false,
             sends: Latest::default(),
             sent: None,
+            clear_selection: false,
             palette: None,
+            accepting: None,
+            accepts: Latest::default(),
+            commit_dialog: None,
+            committing: false,
+            commit_jobs: Latest::default(),
+            commit_note: None,
             updater: update::Updater::new(),
             update: update::Status::Idle,
         }
@@ -358,15 +378,24 @@ impl State {
         check_agents(&self.session_check, &self.agent_folders);
     }
 
+    /// Adds a chip for `reference`; one that's already there stays where it is.
     fn compose(&mut self, reference: LineReference) {
-        if self.reference.as_ref() != Some(&reference) {
-            self.reference = Some(reference);
+        if !self.references.contains(&reference) {
+            self.references.push(reference);
+            self.sent = None;
+        }
+    }
+
+    /// Takes chip `index` off; the composer closes with the last one.
+    fn remove_reference(&mut self, index: usize) {
+        if index < self.references.len() {
+            self.references.remove(index);
             self.sent = None;
         }
     }
 
     fn close_composer(&mut self) {
-        self.reference = None;
+        self.references.clear();
         self.sent = None;
     }
 
@@ -374,7 +403,7 @@ impl State {
         if self.sending {
             return;
         }
-        let (Some(reference), Some(repo)) = (&self.reference, &self.repo) else {
+        let Some(repo) = self.repo.as_ref().filter(|_| !self.references.is_empty()) else {
             return;
         };
         let Some(target) = self.target() else {
@@ -392,7 +421,7 @@ impl State {
         let base = (onlydiffs_core::services::paths::normalize(&tie.cwd)
             != onlydiffs_core::services::paths::normalize(&root))
         .then_some(root.as_path());
-        let message = agents::compose_message(reference, &self.draft.text, base);
+        let message = agents::compose_message(&self.references, &self.draft.text, base);
         self.sending = true;
         self.sent = None;
         self.sends.request((choice, message), |(choice, message)| {
@@ -415,8 +444,12 @@ impl State {
             .repo
             .as_ref()
             .and_then(|old| old.files.get(self.selected?))
-            .map(|file| file.id.clone());
-        let kept = selected.and_then(|id| repo.files.iter().position(|file| file.id == id));
+            .map(|file| (file.id.clone(), file.path.clone()));
+        // An accepted file comes back as a staged row with a new id; stay on it.
+        let kept = selected.and_then(|(id, path)| {
+            let file = accept::follow(&repo.files, &id, &path)?;
+            repo.files.iter().position(|other| other.id == file.id)
+        });
         let index = kept.or((!repo.files.is_empty()).then_some(0));
         self.repo = Some(repo);
         self.reload_panes();
@@ -498,7 +531,7 @@ impl State {
                     if self.active_project.as_deref() != Some(project.id.as_str()) {
                         self.chosen = None;
                     }
-                    self.reference = None;
+                    self.references.clear();
                     self.check_agents();
                     self.active_project = Some(project.id);
                     self.project_name = TextEdit::new("");
@@ -548,13 +581,23 @@ impl State {
         }
         if let Some(result) = self.sends.take() {
             self.sending = false;
-            if result.is_ok() {
-                self.draft = TextEdit::new("");
+            match result {
+                // Sent: the chips, the draft and the selection go, which closes the composer;
+                // the toolbar says where it went.
+                Ok(to) => {
+                    self.draft = TextEdit::new("");
+                    self.references.clear();
+                    self.sent = None;
+                    self.clear_selection = true;
+                    self.note(Ok(commit::Outcome::Sent(to)));
+                }
+                Err(error) => self.sent = Some(Err(error)),
             }
-            self.sent = Some(result);
             changed = true;
         }
         changed |= self.poll_panes();
+        changed |= self.poll_commit();
+        changed |= self.poll_accept();
         let update = self.updater.status();
         if update != self.update {
             self.update = update;
@@ -643,12 +686,24 @@ fn composer_fixture(state: &mut State) {
         claude_session(4343, "shared ui", "/Code/shared-ui"),
     ]);
     state.chosen = Some(4242);
-    state.reference = Some(LineReference {
-        path: "src/review/rules.rs".into(),
-        line: Some(3),
-        removed: false,
-        text: "    if change.touches_config() || score > 3 {".into(),
-    });
+    state.references = vec![
+        LineReference {
+            path: "src/review/rules.rs".into(),
+            line: Some(3),
+            end: None,
+            removed: false,
+            text: "    if change.touches_config() || score > 3 {".into(),
+            excerpt: None,
+        },
+        LineReference {
+            path: "src/review/rules.rs".into(),
+            line: Some(3),
+            end: None,
+            removed: false,
+            text: String::new(),
+            excerpt: Some("touches_config()".into()),
+        },
+    ];
     state.draft = TextEdit::new("Why 3 rather than 5?");
 }
 
@@ -704,6 +759,13 @@ fn rex_fixture(state: &mut State) {
     state.settings.theme = Some("sonoran-dusk".into());
 }
 
+fn commit_fixture(state: &mut State) {
+    fixture(state);
+    state.sessions = Some(Vec::new());
+    state.open_commit_dialog(None);
+    state.commit_dialog.as_mut().unwrap().message = TextEdit::new("Raise the review threshold for config changes");
+}
+
 fn light_fixture(state: &mut State) {
     settings_fixture(state);
     state.settings.theme = Some("porcelain-morning".into());
@@ -749,12 +811,17 @@ fn main() {
             state.reloads.set_waker(waker.clone());
             state.session_check.set_waker(waker.clone());
             state.sends.set_waker(waker.clone());
+            state.commit_jobs.set_waker(waker.clone());
+            state.accepts.set_waker(waker.clone());
             state.patches.set_waker(waker.clone());
             state.updater.set_waker(waker.clone());
             state.waker = Some(waker);
         }),
         poll: Some(|state, now, tx| {
             let repo_changed = state.poll();
+            if std::mem::take(&mut state.clear_selection) {
+                tx.clear_text_selection();
+            }
             let wake_changed = state.home && state.wake.tick(now, tx);
             repo_changed || wake_changed
         }),
@@ -770,6 +837,7 @@ fn main() {
             ("long", long_fixture),
             ("zoomed", zoomed_fixture),
             ("light-theme", light_fixture),
+            ("commit", commit_fixture),
             ("projects", projects_fixture),
         ],
         ..AppSpec::new(
@@ -884,6 +952,148 @@ mod tests {
         assert!(rt.find("diff/src/review/rules.rs/true").is_some());
     }
 
+    /// With no Claude session, Commit asks for a message and commits everything itself.
+    #[test]
+    fn commit_without_an_agent_asks_for_the_message_and_commits_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").arg("-C").arg(root).args(args).status().unwrap().success())
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "first"]);
+        std::fs::write(root.join("a.txt"), "changed").unwrap();
+
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        state.repo.as_mut().unwrap().repo_path = root.to_string_lossy().into_owned();
+        state.sessions = Some(Vec::new());
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let (x, y) = rt.find("commit").expect("commit button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("commit-dialog").is_some(), "no agent, so the dialog asks");
+
+        let (x, y) = rt.find("commit-confirm").expect("commit in the dialog");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("commit-error").is_some(), "an empty message is refused");
+
+        rt.update(|s, _| s.commit_dialog.as_mut().unwrap().message = TextEdit::new("Change a"));
+        rt.frame(3.0 / 60.0);
+        let (x, y) = rt.find("commit-confirm").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(4.0 / 60.0);
+        let done = poll_until(&mut rt.state, |s| s.commit_note.is_some());
+        assert!(done, "committing={} dialog={:?}", rt.state.committing, rt.state.commit_dialog.as_ref().map(|d| (d.message.text.clone(), d.error.clone())));
+        assert!(rt.state.commit_dialog.is_none());
+        assert!(matches!(
+            &rt.state.commit_note,
+            Some((Ok(commit::Outcome::Committed { subject, .. }), _)) if subject == "Change a"
+        ));
+        let status = std::process::Command::new("git").arg("-C").arg(root).args(["status", "--porcelain"]).output().unwrap();
+        assert!(status.stdout.is_empty());
+    }
+
+    /// Accept in the title bar stages the file and the review stays on it; pressing it again
+    /// takes it back out.
+    #[test]
+    fn accept_stages_the_file_and_the_review_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").arg("-C").arg(root).args(args).status().unwrap().success())
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "first"]);
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+
+        let mut state = State::new(String::new());
+        state.home = false;
+        state.repo = Some(review::load_repo(&root_str).unwrap());
+        state.selected = Some(0);
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let staged = |rt: &Runtime<State>| rt.state.repo.as_ref().unwrap().files.iter().map(|f| f.staged).collect::<Vec<_>>();
+        assert_eq!(staged(&rt), [false]);
+
+        let (x, y) = rt.find("accept/unstaged:a.txt").expect("accept in the title bar");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(poll_until(&mut rt.state, |s| s.repo.as_ref().unwrap().files.iter().all(|f| f.staged)));
+        assert_eq!(rt.state.selected, Some(0), "the review stays on the accepted file");
+        rt.update(|_, _| {});
+        rt.frame(2.0 / 60.0);
+
+        let (x, y) = rt.find("accept/staged:a.txt").expect("now it reads Accepted");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(3.0 / 60.0);
+        assert!(poll_until(&mut rt.state, |s| s.repo.as_ref().unwrap().files.iter().all(|f| !f.staged)));
+    }
+
+    /// Dragging across code adds exactly what was selected as a chip, beside any clicked line.
+    #[test]
+    fn a_drag_across_code_adds_the_selection_as_a_chip() {
+        for split in [false, true] {
+            let mut state = State::new(String::new());
+            fixture(&mut state);
+            if split {
+                state.settings.diff_layout = settings::DiffLayout::Split;
+            }
+            let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            // From the middle of the added line 3 to the middle of line 4.
+            let (x, y) = rt.find("line/src/review/rules.rs:3/false").expect("added line 3");
+            let (_, y4) = rt.find("line/src/review/rules.rs:4/false").expect("line 4");
+            let x = if split { x + 40.0 } else { x - 200.0 };
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 60.0, y);
+            rt.pointer_move(x + 60.0, y4);
+            rt.pointer_up(x + 60.0, y4);
+            rt.frame(1.0 / 60.0);
+            rt.frame(2.0 / 60.0);
+            let chip = rt.state.references.last().cloned().unwrap_or_else(|| panic!("split={split}: a chip"));
+            eprintln!("split={split} {chip:?}");
+            assert_eq!((chip.line, chip.end, chip.removed), (Some(3), Some(4), false), "split={split}");
+            assert!(chip.excerpt.as_deref().is_some_and(|text| text.contains('\n')), "split={split}");
+            assert_eq!(rt.state.references.len(), 1, "a drag isn't also a click");
+        }
+    }
+
+    /// On the left of a split diff, a selection of removed lines counts in the old version.
+    #[test]
+    fn a_selection_on_the_left_of_a_split_diff_refers_to_the_old_lines() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        state.settings.diff_layout = settings::DiffLayout::Split;
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let (x, y) = rt.find("line/src/review/rules.rs:3 (removed)/true").expect("removed line 3, left");
+        rt.pointer_down(x - 40.0, y);
+        rt.pointer_move(x + 20.0, y);
+        rt.pointer_up(x + 20.0, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(2.0 / 60.0);
+        let chip = rt.state.references.last().cloned().expect("a chip");
+        assert_eq!((chip.line, chip.end, chip.removed), (Some(3), None, true));
+        assert!(chip.excerpt.is_some());
+    }
+
     fn poll_until(state: &mut State, done: impl Fn(&State) -> bool) -> bool {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -970,7 +1180,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        let reference = rt.state.reference.clone().expect("a reference");
+        let reference = rt.state.references.last().cloned().expect("a reference");
         assert_eq!(reference.line, Some(3));
         assert!(!reference.removed);
         assert!(rt.find("composer").is_some());
@@ -979,14 +1189,22 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(2.0 / 60.0);
-        assert!(rt.state.reference.as_ref().unwrap().removed);
-        assert_eq!(rt.state.reference.as_ref().unwrap().text, "    if score > 5 {");
+        assert_eq!(rt.state.references.len(), 2, "a second click adds a second chip");
+        assert!(rt.state.references[1].removed);
+        assert_eq!(rt.state.references[1].text, "    if score > 5 {");
 
-        let (x, y) = rt.find("close-composer").unwrap();
+        let (x, y) = rt.find("chip-remove/0").expect("each chip has its own ×");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.5 / 60.0);
+        assert_eq!(rt.state.references.len(), 1);
+        assert!(rt.state.references[0].removed);
+
+        let (x, y) = rt.find("chip-remove/0").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(3.0 / 60.0);
-        assert!(rt.find("composer").is_none());
+        assert!(rt.find("composer").is_none(), "the composer closes with its last chip");
     }
 
     #[test]
@@ -1117,7 +1335,7 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(6.5 / 60.0);
         assert_eq!(rt.state.focused_pane, panes::MAIN);
-        assert!(rt.state.reference.is_some());
+        assert!(!rt.state.references.is_empty());
         let (x, y) = rt.find(&format!("pane/{id}")).expect("the pane");
         rt.pointer_down(x, y + 60.0);
         rt.pointer_up(x, y + 60.0);
@@ -1150,16 +1368,38 @@ mod tests {
             .map(|choice| choice.tie.pid);
         assert!(state.target().is_some(), "sessions: {:?}", state.sessions);
         println!("route: {}", state.target().unwrap().route());
-        state.reference = Some(LineReference::file("README.md"));
+        state.references = vec![LineReference::file("README.md")];
         state.draft = TextEdit::new(
             "This is a delivery test from the onlydiffs desktop app. Reply only with: received.",
         );
         state.send();
         assert!(state.sending);
-        assert!(poll_until(&mut state, |s| s.sent.is_some()));
-        println!("{:?}", state.sent);
-        assert!(matches!(state.sent, Some(Ok(_))));
-        assert!(state.draft.text.is_empty());
+        assert!(poll_until(&mut state, |s| !s.sending));
+        println!("{:?} {:?}", state.sent, state.commit_note);
+        assert!(matches!(state.commit_note, Some((Ok(commit::Outcome::Sent(_)), _))));
+        assert!(state.draft.text.is_empty() && state.references.is_empty());
+    }
+
+    /// A message that went through clears the chips and the draft, closing the composer, and
+    /// resets the text selection; the toolbar says where it went.
+    #[test]
+    fn a_sent_message_closes_the_composer_and_clears_the_selection() {
+        let mut state = State::new(String::new());
+        composer_fixture(&mut state);
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("composer").is_some());
+        rt.update(|s, _| {
+            s.sending = true;
+            s.sends.request((), |_| Ok("review rules".to_owned()));
+        });
+        assert!(poll_until(&mut rt.state, |s| !s.sending));
+        assert!(rt.state.references.is_empty() && rt.state.draft.text.is_empty());
+        assert!(rt.state.clear_selection, "the window clears the selection next");
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("composer").is_none());
+        assert!(rt.find("commit-note").is_some(), "Sent to review rules, in the toolbar");
     }
 
     /// Typing into a Rex pane whose agent has quit is refused:
