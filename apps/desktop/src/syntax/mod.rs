@@ -19,7 +19,7 @@ pub mod theme;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-pub use highlight::{Highlights, Span};
+pub use highlight::Highlights;
 
 use highlight::Highlighter;
 use registry::LanguageRegistry;
@@ -45,3 +45,4 @@ pub fn highlight(path: &str, text: &str) -> Option<Arc<Highlights>> {
     let source = Source::new(text);
     Highlighter::default().highlight(&language, &source).ok().map(Arc::new)
 }
+

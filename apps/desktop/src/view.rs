@@ -2,14 +2,14 @@ use onlydiffs_core::contract::{ChangeStatus, FileChange};
 use rune::color::hex;
 use rune::tok::type_;
 use rune::{
-    Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, col, el, icon, row, text, text_input,
+    Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, col, el, icon, rich, row, text, text_input,
 };
 
 use crate::State;
 use crate::agents::{LineReference, SessionChoice};
 use crate::engine::{Line, Row, RowKind, SplitRow};
 use crate::projects::folder_name;
-use crate::review::Patch;
+use crate::review::{Patch, Text};
 
 pub const TOOLBAR_HEIGHT: f32 = 36.0;
 const CONTROL_HEIGHT: f32 = 24.0;
@@ -41,29 +41,35 @@ struct Palette {
     added_bg: Color,
     removed: Color,
     removed_bg: Color,
+    focus: Color,
+    theme: &'static crate::themes::Theme,
 }
 
 impl Palette {
-    fn vesper() -> Self {
-        // https://github.com/raunofreiberg/vesper/blob/main/themes/Vesper-dark-color-theme.json
-        let color = |value| hex(value).expect("valid Vesper color");
+    /// The palette of the theme chosen in settings.
+    fn of(s: &State) -> Self {
+        let theme = crate::themes::find(s.settings.theme.as_deref().unwrap_or(crate::themes::VESPER));
+        let color = |value: &str| hex(value).unwrap_or(Color::WHITE);
+        let accent = color(&theme.accent);
         Self {
-            base: color("#101010"),
-            surface: color("#161616"),
-            border: color("#1c1c1c"),
-            input: color("#1c1c1c"),
-            selected: color("#232323"),
-            hover: color("#282828"),
-            text: color("#fff"),
-            muted: color("#a0a0a0"),
-            accent: color("#ffc799"),
-            accent_hover: color("#ffcfa8"),
-            on_accent: color("#000"),
-            selection: color("#ffffff25"),
-            added: color("#99ffe4"),
-            added_bg: color("#99ffe415"),
-            removed: color("#ff8080"),
-            removed_bg: color("#ff808015"),
+            base: color(&theme.base),
+            surface: color(&theme.surface),
+            border: color(&theme.border),
+            input: color(&theme.input),
+            selected: color(&theme.selected),
+            hover: color(&theme.hover),
+            text: color(&theme.text),
+            muted: color(&theme.muted),
+            accent,
+            accent_hover: color(&theme.accent_hover),
+            on_accent: color(&theme.on_accent),
+            selection: color(&theme.selection),
+            added: color(&theme.added),
+            added_bg: color(&theme.added_bg),
+            removed: color(&theme.removed),
+            removed_bg: color(&theme.removed_bg),
+            focus: Color { a: 0.33, ..accent },
+            theme,
         }
     }
 }
@@ -123,7 +129,16 @@ fn path_input(s: &State, p: Palette) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = Palette::vesper();
+    let screen = screen(s, cx);
+    el().key("root")
+        .w_full()
+        .h_full()
+        .child(screen)
+        .children(s.palette.as_ref().map(|open| command_palette(s, open, Palette::of(s))))
+}
+
+fn screen(s: &State, cx: &mut Cx<State>) -> El {
+    let p = Palette::of(s);
     let [top, right, bottom, left] = cx.safe_area();
     let chrome = cx.chrome_insets();
     cx.caption_color(p.text);
@@ -138,6 +153,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .window_drag()
         .child(home_button(s, p))
         .child(el().grow(1.0));
+    let settings_button = button(
+        "settings",
+        "Settings",
+        if s.settings_open { ButtonStyle::Selected } else { ButtonStyle::Plain },
+        p,
+        |s| if s.settings_open { s.close_settings() } else { s.open_settings() },
+    )
+    .help("Settings  ⌘,");
     if let Some(repo) = s.repo.as_ref().filter(|_| !s.home) {
         toolbar = toolbar
             .child(
@@ -154,6 +177,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 State::refresh,
             ));
     }
+    toolbar = toolbar.children(update_status(s, p)).child(settings_button);
 
     let mut window = col()
         .w_full()
@@ -183,6 +207,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     let Some(repo) = s.repo.as_ref().filter(|_| !s.home) else {
+        if s.settings_open {
+            return window.child(
+                row()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .px(PANEL_INSET)
+                    .pb(PANEL_INSET)
+                    .child(settings_page(s, p)),
+            );
+        }
         return window.child(project_picker(s, cx, p));
     };
     let project = s.current_project();
@@ -308,55 +343,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     let file = s.selected.and_then(|index| repo.files.get(index));
-    let panel = review_panel(p);
-    let review = match file {
-        Some(file) => panel
+    let main = match file {
+        Some(file) => review_panel(p)
             .child(
-                row()
-                    .w_full()
-                    .h(32.0)
-                    .px(7.0)
-                    .gap(3.0)
-                    .center_y()
-                    .child(
-                        text(file.path.clone())
-                            .font(CODE)
-                            .color(p.text)
-                            .grow(1.0)
-                            .truncate_middle(),
-                    )
-                    .child(button(
-                        "unified",
-                        "Unified",
-                        if s.split {
-                            ButtonStyle::Plain
-                        } else {
-                            ButtonStyle::Selected
-                        },
-                        p,
-                        |s| s.split = false,
-                    ))
-                    .child(button(
-                        "split",
-                        "Split",
-                        if s.split {
-                            ButtonStyle::Selected
-                        } else {
-                            ButtonStyle::Plain
-                        },
-                        p,
-                        |s| s.split = true,
-                    )),
+                pane_header(file.path.clone(), p)
+                    .children((!s.panes.is_empty()).then(|| zoom_button(s, crate::panes::MAIN, p))),
             )
             .child(el().w_full().h(1.0).fill(p.border))
-            .child(diff(s, file, p))
+            .child(diff(s, Shown::Main(file), p))
             .children(s.reference.as_ref().map(|reference| composer(s, reference, p))),
-        None => panel.child(message(
+        None => review_panel(p).child(message(
             "Working tree clean",
             "Staged, unstaged, and untracked files appear here when they change.",
             p,
         )),
     };
+    let review = if s.settings_open { settings_page(s, p) } else { panes(s, main, p) };
     window
         .child(
             row()
@@ -653,6 +655,7 @@ fn file_button(index: usize, file: &FileChange, selected: bool, p: Palette) -> E
         .children((file.additions > 0).then(|| label(format!("+{}", file.additions), p.added)))
         .children((file.deletions > 0).then(|| label(format!("−{}", file.deletions), p.removed)))
         .on_press(move |s: &mut State| s.select(index))
+        .on_secondary_press(move |s: &mut State, at, tx| s.file_menu(index, at, tx))
 }
 
 fn message(title: &str, detail: &str, p: Palette) -> El {
@@ -667,8 +670,40 @@ fn message(title: &str, detail: &str, p: Palette) -> El {
         .child(label(detail, p.muted).truncate())
 }
 
-fn diff(s: &State, file: &FileChange, p: Palette) -> El {
-    let patch = match &s.patch {
+/// Which diff a pane draws: the main review's, or extra pane `index`'s.
+#[derive(Clone, Copy)]
+enum Shown<'a> {
+    Main(&'a FileChange),
+    Pane(usize),
+}
+
+/// The patch, the path and a key prefix for what `shown` draws.
+fn shown_patch<'a>(s: &'a State, shown: Shown) -> Option<(&'a Option<Result<Patch, String>>, &'a str, String, u64)> {
+    match shown {
+        Shown::Main(_) => {
+            let path = s.selected.and_then(|index| s.repo.as_ref()?.files.get(index))?;
+            Some((&s.patch, path.path.as_str(), String::new(), s.generation))
+        }
+        Shown::Pane(index) => {
+            let pane = s.panes.get(index)?;
+            Some((&pane.patch, pane.path.as_str(), format!("pane{}/", pane.id), pane.generation))
+        }
+    }
+}
+
+/// A pane's bottom corners, just inside its 1 point border.
+const BOTTOM_CORNERS: [f32; 4] = [0.0, 0.0, PANEL_RADIUS - 1.0, PANEL_RADIUS - 1.0];
+
+fn diff(s: &State, shown: Shown, p: Palette) -> El {
+    let round_bottom = !matches!(shown, Shown::Main(_)) || s.reference.is_none();
+    let Some((patch, _, prefix, generation)) = shown_patch(s, shown) else {
+        return el();
+    };
+    let id = match shown {
+        Shown::Main(file) => file.id.clone(),
+        Shown::Pane(index) => s.panes[index].file_id.clone(),
+    };
+    let patch = match patch {
         Some(Ok(Patch::Text(patch))) if patch.rows.is_empty() => {
             return message(
                 "No text changes",
@@ -683,35 +718,41 @@ fn diff(s: &State, file: &FileChange, p: Palette) -> El {
         Some(Err(error)) => return message("Couldn't load diff", error, p),
         None => return message("Loading diff…", "Reading both versions of this file.", p),
     };
-    let split = s.split;
+    let split = s.split();
+    let pane = match shown {
+        Shown::Main(_) => None,
+        Shown::Pane(index) => Some(index),
+    };
     let count = if split {
         patch.split.len()
     } else {
         patch.rows.len()
     };
     let rows = col()
-        .key("diff-rows")
+        .key(format!("{prefix}diff-rows"))
         .w_full()
         .growth(GrowthSpec::default())
-        .virtual_rows_version((s.generation, split))
+        .virtual_rows_version((generation, split))
         .virtual_rows(
             count,
             ROW_HEIGHT,
             |_: &State, i| format!("diff-row/{i}").into(),
             move |s: &State, i| {
-                let Some(Ok(Patch::Text(patch))) = &s.patch else {
-                    return el();
+                // The main pane's file is looked up again: rows outlive this frame's borrow.
+                let shown = match pane {
+                    Some(index) => Shown::Pane(index),
+                    None => match s.selected.and_then(|index| s.repo.as_ref()?.files.get(index)) {
+                        Some(file) => Shown::Main(file),
+                        None => return el(),
+                    },
                 };
-                let Some(path) = s
-                    .selected
-                    .and_then(|index| s.repo.as_ref()?.files.get(index))
-                    .map(|file| file.path.as_str())
-                else {
+                let Some((Some(Ok(Patch::Text(patch))), path, _, _)) = shown_patch(s, shown) else {
                     return el();
                 };
                 let at = Target {
                     path,
                     current: s.reference.as_ref(),
+                    patch,
                 };
                 if split {
                     match patch.split.get(i) {
@@ -737,11 +778,15 @@ fn diff(s: &State, file: &FileChange, p: Palette) -> El {
             },
         );
     col()
-        .key(format!("diff/{}/{split}", file.id))
+        .key(format!("{prefix}diff/{id}/{split}"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
+        // The pane's rounded clip doesn't reach into a scroll view, so rows would paint over
+        // its bottom corners; round them here, inside the pane's border. With the composer
+        // under it, the composer is the bottom and rounds them instead.
+        .clip_corners(if round_bottom { BOTTOM_CORNERS } else { [0.0; 4] })
         .child(rows)
 }
 
@@ -766,6 +811,7 @@ fn fold(hidden: u32, p: Palette) -> El {
 struct Target<'a> {
     path: &'a str,
     current: Option<&'a LineReference>,
+    patch: &'a Text,
 }
 
 /// What clicking `value` refers to: a removed line by its old number, any other by its new one.
@@ -786,7 +832,9 @@ fn reference_for(value: &Line, path: &str) -> Option<LineReference> {
 
 fn line(value: Option<&Line>, left_side: bool, at: Target, p: Palette) -> El {
     let Some(value) = value else {
-        return el().h(ROW_HEIGHT).min_w(0.0).fill(p.surface);
+        // The same padding as a line: a grown half gets its share plus its padding, so
+        // halves that pad differently split a row unevenly.
+        return el().h(ROW_HEIGHT).min_w(0.0).px(6.0).fill(p.surface);
     };
     let reference = reference_for(value, at.path);
     let current = reference.is_some() && reference.as_ref() == at.current;
@@ -825,13 +873,7 @@ fn line(value: Option<&Line>, left_side: bool, at: Target, p: Palette) -> El {
             ),
         )
         .child(text(mark).font(SMALL.mono()).color(foreground).w(8.0))
-        .child(
-            text(value.text.replace('\t', "    "))
-                .font(CODE)
-                .color(p.text)
-                .grow(1.0)
-                .truncate(),
-        )
+        .child(code(value, at.patch, p))
 }
 
 fn tone_color(ready: bool, any: bool, p: Palette) -> Color {
@@ -866,9 +908,14 @@ fn claude_status(s: &State, p: Palette) -> El {
         (_, Some(target), _) => (
             format!("Claude · {}", session_name(target)),
             format!(
-                "Messages go to pid {} in {}.",
+                "Messages go to pid {} in {}, {}.",
                 target.tie.pid,
-                target.tie.folder()
+                target.tie.folder(),
+                if target.channel {
+                    "over the onlydiffs channel"
+                } else {
+                    "typed into its Rex pane"
+                }
             ),
         ),
         (_, None, 0) => match claude.first() {
@@ -920,7 +967,12 @@ fn composer(s: &State, reference: &LineReference, p: Palette) -> El {
             el().key(format!("session/{pid}"))
                 .role("radio")
                 .checked(picked)
-                .help(format!("pid {} in {}", pid, choice.tie.folder()))
+                .help(format!(
+                    "pid {} in {}, via {}",
+                    pid,
+                    choice.tie.folder(),
+                    choice.route()
+                ))
                 .focusable(true)
                 .press_on_return()
                 .focus_ring(1.0, 1.0, p.accent)
@@ -993,6 +1045,7 @@ fn composer(s: &State, reference: &LineReference, p: Palette) -> El {
         .on_press(State::close_composer);
     col()
         .key("composer")
+        .clip_corners(BOTTOM_CORNERS)
         .w_full()
         .px(7.0)
         .py(6.0)
@@ -1018,4 +1071,407 @@ fn composer(s: &State, reference: &LineReference, p: Palette) -> El {
         )
         .child(row().w_full().gap(5.0).child(input).child(send))
         .children(note)
+}
+
+/// A line of code in the theme's syntax colours, its tabs drawn as four spaces.
+fn code(value: &Line, patch: &Text, p: Palette) -> El {
+    let (highlights, number) = if value.kind == RowKind::Removed {
+        (patch.old.as_deref(), value.old_number)
+    } else {
+        (patch.new.as_deref(), value.new_number)
+    };
+    let spans = highlights
+        .zip(number)
+        .and_then(|(highlights, number)| highlights.lines.get(number.checked_sub(1)? as usize));
+    let source = value.text.as_str();
+    // Where each byte of the line lands once tabs are expanded.
+    let mut shown = String::with_capacity(source.len());
+    let mut at = vec![0; source.len() + 1];
+    for (index, ch) in source.char_indices() {
+        at[index] = shown.len();
+        if ch == '\t' {
+            shown.push_str("    ");
+        } else {
+            shown.push(ch);
+        }
+    }
+    at[source.len()] = shown.len();
+    let spans = spans
+        .into_iter()
+        .flatten()
+        .filter(|span| span.range.start < span.range.end && span.range.end <= source.len())
+        .map(|span| {
+            let (color, italic) = crate::syntax::theme::style(span.id, &p.theme.syntax);
+            let styled = rune::Span::new(at[span.range.start], at[span.range.end]).color(color);
+            if italic { styled.italic() } else { styled }
+        })
+        .collect();
+    rich(shown, spans)
+        .font(CODE)
+        .color(p.text)
+        .grow(1.0)
+        .min_w(0.0)
+        .truncate()
+}
+
+/// The ⌘K palette over a dimmed window: a search field, then the matching rows by section.
+fn command_palette(s: &State, open: &crate::palette::Open, p: Palette) -> El {
+    let rows = s.palette_rows();
+    let input = text_input(&open.query, type_::LABEL)
+        .key("palette-input")
+        .label("Search files, projects and commands")
+        .placeholder("Search files, or run a command…", p.muted)
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .autofocus()
+        .single_line()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .on_edit(|s: &mut State| &mut s.palette.as_mut().expect("the palette is open").query)
+        .on_input_change(|s: &mut State, _| s.palette_edited())
+        .on_input_key(|s: &mut State, key, tx| s.palette_key(key, tx))
+        .on_submit(|s: &mut State, tx| {
+            let highlight = s.palette.as_ref().map_or(0, |open| open.highlight);
+            s.run_palette_tx(highlight, tx);
+        });
+    let mut list = col().key("palette-list").w_full().max_h(360.0).px(5.0).pb(5.0).gap(1.0);
+    let mut section = "";
+    for (index, item) in rows.iter().enumerate() {
+        if item.section != section {
+            section = item.section;
+            list = list.child(
+                text(section)
+                    .font(SMALL)
+                    .color(p.muted)
+                    .px(7.0)
+                    .pt(8.0)
+                    .pb(3.0),
+            );
+        }
+        let lit = index == open.highlight;
+        let mut line = row()
+            .key(crate::palette::row_key(index))
+            .role("option")
+            .label(item.label.clone())
+            .h(28.0)
+            .px(7.0)
+            .gap(6.0)
+            .center_y()
+            .radius(4.0)
+            .fill(if lit { p.selected } else { p.surface })
+            .hover(p.hover)
+            .on_press_tx(move |s: &mut State, tx| s.run_palette_tx(index, tx));
+        if let crate::palette::Command::OpenFile(_) = item.command {
+            line = line.child(
+                text(crate::file_icon::for_path(&item.label))
+                    .font(FILE_ICON)
+                    .color(if lit { p.accent } else { p.muted })
+                    .w(13.0)
+                    .a11y_hidden(),
+            );
+        }
+        list = list.child(
+            line.child(
+                text(item.label.clone())
+                    .font(type_::LABEL)
+                    .color(if lit { p.accent } else { p.text })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_middle(),
+            )
+            .children((!item.hint.is_empty()).then(|| label(item.hint.clone(), p.muted))),
+        );
+    }
+    if rows.is_empty() {
+        list = list.child(label("Nothing matches.", p.muted).px(7.0).py(8.0));
+    }
+    let panel = col()
+        .key("palette")
+        .role("dialog")
+        .label("Command palette")
+        .w(520.0)
+        .radius(PANEL_RADIUS)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .clip_rounded(PANEL_RADIUS)
+        .modal(true, State::close_palette)
+        .child(input)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(list.scroll(ScrollSpec::default()));
+    col()
+        .key("palette-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(84.0)
+        .fill(hex("#00000066").expect("a valid scrim colour"))
+        .child(panel)
+}
+
+/// A pane's title bar: the file's icon and path.
+fn pane_header(path: String, p: Palette) -> El {
+    row()
+        .w_full()
+        .h(32.0)
+        .px(7.0)
+        .gap(3.0)
+        .center_y()
+        .child(
+            text(crate::file_icon::for_path(&path))
+                .font(FILE_ICON)
+                .color(p.accent)
+                .w(14.0)
+                .a11y_hidden(),
+        )
+        .child(text(path).font(CODE).color(p.text).grow(1.0).min_w(0.0).truncate_middle())
+}
+
+/// An extra pane: its file, a close button, and the diff.
+fn extra_pane(s: &State, index: usize, p: Palette) -> El {
+    let pane = &s.panes[index];
+    let id = pane.id;
+    let close = el()
+        .key(format!("close-pane/{id}"))
+        .role("button")
+        .label("Close this pane")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .hover(p.hover)
+        .child(label("×".to_owned(), p.muted))
+        .on_press(move |s: &mut State| s.close_pane(id));
+    let body = if pane.gone {
+        message("No longer changed", "This file left the change list.", p)
+    } else {
+        diff(s, Shown::Pane(index), p)
+    };
+    let focused = s.focused_pane == id;
+    focus_on_press(review_panel(p), id)
+        .key(format!("pane/{id}"))
+        .border(1.0, if focused { p.focus } else { p.border })
+        .child(
+            pane_header(pane.path.clone(), p)
+                .child(zoom_button(s, id, p))
+                .child(close),
+        )
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(body)
+}
+
+/// The panes as the layout tree has them, each divider draggable.
+fn panes(s: &State, main: El, p: Palette) -> El {
+    let kit = rune_kit::Kit::neutral(true);
+    let mut main = Some(main);
+    match s.zoomed_pane() {
+        Some(id) => node(s, &crate::panes::Node::Leaf(id), &mut main, &kit, p),
+        None => node(s, &s.layout, &mut main, &kit, p),
+    }
+}
+
+fn node(s: &State, at: &crate::panes::Node, main: &mut Option<El>, kit: &rune_kit::Kit, p: Palette) -> El {
+    match at {
+        crate::panes::Node::Leaf(crate::panes::MAIN) => {
+            let main = main.take().unwrap_or_else(el);
+            if s.panes.is_empty() {
+                main
+            } else {
+                let border = if s.focused_pane == crate::panes::MAIN { p.focus } else { p.border };
+                focus_on_press(main.border(1.0, border), crate::panes::MAIN)
+            }
+        }
+        crate::panes::Node::Leaf(id) => match s.panes.iter().position(|pane| pane.id == *id) {
+            Some(index) => extra_pane(s, index, p),
+            None => el(),
+        },
+        crate::panes::Node::Split { id, axis, ratio, first, second } => {
+            let split = *id;
+            let first = node(s, first, main, kit, p);
+            let second = node(s, second, main, kit, p);
+            rune_kit::SplitPane::new(*axis, *ratio, first, second)
+                .key(format!("pane-split/{split}"))
+                .min_sizes(180.0, 180.0)
+                .divider_width(6.0)
+                .divider_color(p.base)
+                .active_color(p.accent)
+                .on_change(move |s: &mut State, ratio| s.set_split_ratio(split, ratio))
+                .build(kit)
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .h_full()
+        }
+    }
+}
+
+/// The settings page, in place of the review: the diff layout is set here and nowhere else.
+fn settings_page(s: &State, p: Palette) -> El {
+    let current = s.settings.diff_layout;
+    let choices = row().gap(3.0).children(crate::settings::DiffLayout::ALL.iter().map(|&layout| {
+        let picked = layout == current;
+        el().key(format!("layout/{}", layout.id()))
+            .role("radio")
+            .label(format!("{} diffs", layout.label()))
+            .checked(picked)
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.0, 1.0, p.accent)
+            .h(CONTROL_HEIGHT)
+            .px(10.0)
+            .radius(4.0)
+            .center()
+            .fill(if picked { p.selected } else { p.surface })
+            .border(1.0, if picked { p.accent } else { p.border })
+            .hover(p.hover)
+            .child(label(layout.label(), if picked { p.accent } else { p.text }))
+            .on_press(move |s: &mut State| s.set_layout(layout))
+    }));
+    let setting = |name: &str, detail: &str, control: El| {
+        row()
+            .w_full()
+            .py(10.0)
+            .gap(12.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(name.to_owned()).font(type_::LABEL).color(p.text))
+                    .child(text(detail.to_owned()).font(SMALL).color(p.muted).wrap().w_full()),
+            )
+            .child(control)
+    };
+    review_panel(p)
+        .key("settings-page")
+        .on_escape(|s: &mut State, _| s.close_settings())
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .px(12.0)
+                .center_y()
+                .child(text("Settings").font(type_::LABEL).color(p.text).grow(1.0))
+                .child(button("close-settings", "Done", ButtonStyle::Plain, p, State::close_settings)),
+        )
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(
+            col()
+                .w_full()
+                .max_w(560.0)
+                .px(16.0)
+                .pt(14.0)
+                .child(text("Appearance").font(SMALL).color(p.muted).pt(14.0).pb(2.0))
+                .child(setting(
+                    "Theme",
+                    "Vesper, or one of the themes from Rex. New installs start in the theme Rex is set to.",
+                    theme_choice(p),
+                ))
+                .child(text("Diffs").font(SMALL).color(p.muted).pt(14.0).pb(2.0))
+                .child(setting(
+                    "Layout",
+                    "Unified puts removed lines above the lines that replace them; Split puts the old version on the left.",
+                    choices,
+                )),
+        )
+}
+
+/// The button that opens the theme menu, showing the theme in use.
+fn theme_choice(p: Palette) -> El {
+    row()
+        .key("theme-choice")
+        .role("button")
+        .label(format!("Theme: {}", p.theme.name))
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(10.0)
+        .gap(6.0)
+        .radius(4.0)
+        .center_y()
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .hover(p.hover)
+        .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
+        .child(label(p.theme.name.clone(), p.text))
+        .child(label("▾", p.muted))
+        .on_press_tx(|s: &mut State, tx| s.choose_theme(tx))
+}
+
+/// Any press inside the pane, on a diff line included, focuses it; the press still does what
+/// it does.
+fn focus_on_press(pane: El, id: u64) -> El {
+    pane.on_any_press(move |s: &mut State, _, at: rune::PointerEvent, _| {
+        if at.x >= 0.0 && at.y >= 0.0 && at.x <= at.w && at.y <= at.h {
+            s.focus_pane(id);
+        }
+    })
+}
+
+/// Zoom: the pane takes the whole review area, the others staying open behind it. Restore
+/// puts the layout back as it was.
+fn zoom_button(s: &State, id: u64, p: Palette) -> El {
+    let zoomed = s.zoomed_pane() == Some(id);
+    let (glyph, name) = if zoomed {
+        (&crate::icons::RESTORE, "Restore pane")
+    } else {
+        (&crate::icons::ZOOM, "Zoom pane")
+    };
+    el().key(format!("zoom-pane/{id}"))
+        .role("button")
+        .label(name)
+        .help(name)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .hover(p.hover)
+        .child(icon(glyph, 12.0).color(if zoomed { p.accent } else { p.muted }))
+        .on_press(move |s: &mut State| s.toggle_zoom(id))
+}
+
+/// The updater in the toolbar: quiet until there is something to say, then "Restart to
+/// Update" once a new version is in place.
+fn update_status(s: &State, p: Palette) -> Option<El> {
+    use crate::update::Status;
+    let percent = |progress: Option<f32>| progress.map_or(String::new(), |f| format!(" {:.0}%", f * 100.0));
+    Some(match &s.update {
+        Status::Idle => return None,
+        Status::Checking => label("Checking for updates…", p.muted).key("update-status"),
+        Status::Downloading { version, progress } => {
+            label(format!("Downloading {version}…{}", percent(*progress)), p.muted).key("update-status")
+        }
+        Status::Installing { version } => label(format!("Installing {version}…"), p.muted).key("update-status"),
+        Status::UpToDate => label("onlydiffs is up to date", p.muted).key("update-status"),
+        Status::Errored(error) => label(format!("Update failed: {error}"), p.removed)
+            .key("update-status")
+            .help(error.clone())
+            .max_w(320.0)
+            .truncate(),
+        Status::Updated { version } => el()
+            .key("restart-to-update")
+            .role("button")
+            .label(format!("Restart to update to {version}"))
+            .help(format!("{version} is installed; restart to run it"))
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.0, 1.0, p.accent)
+            .h(CONTROL_HEIGHT)
+            .px(10.0)
+            .radius(4.0)
+            .center()
+            .fill(p.accent)
+            .hover(p.accent_hover)
+            .child(label("Restart to Update", p.on_accent))
+            .on_press_tx(|_: &mut State, tx| tx.relaunch()),
+    })
 }

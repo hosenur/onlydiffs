@@ -146,25 +146,67 @@ pub struct SessionChoice {
     pub tie: Tie,
     /// Why this detected session cannot take a message yet.
     pub unavailable: Option<&'static str>,
+    /// Its onlydiffs channel is up: the message is handed over and acknowledged.
+    pub channel: bool,
+    /// The Rex pane it runs in, where a message can be typed instead.
+    pub rex: Option<rex::Pane>,
 }
 
-/// Every Claude session in a project folder, plus reachable sessions elsewhere.
-/// Sessions in project folders come first; each agent keeps newest-first order.
+impl SessionChoice {
+    /// How a message would get there, for showing.
+    pub fn route(&self) -> &'static str {
+        if self.channel {
+            "channel"
+        } else if self.rex.is_some() {
+            "Rex"
+        } else {
+            "none"
+        }
+    }
+}
+
+/// Whether `cwd` is one of `folders` or inside one. No folders means anywhere.
+fn in_folders(cwd: &Path, folders: &[PathBuf]) -> bool {
+    folders.is_empty()
+        || folders
+            .iter()
+            .any(|folder| paths::is_within(&paths::normalize(cwd), &paths::normalize(folder)))
+}
+
+/// The sessions working in `folders` (or in a folder below one), reachable or not, each
+/// agent newest first. With no folders, every reachable session on this Mac.
 pub async fn session_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
-    let (claude, codex) = tokio::join!(claude::detect_all(), codex::detect_all());
+    let (claude, codex, panes) =
+        tokio::join!(claude::detect_all(), codex::detect_all(), rex::discover());
+    // Rex missing or not running only means there is no second way in.
+    let panes: Vec<_> = panes
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pane| pane.agent == rex::Agent::Claude)
+        .collect();
+    let in_rex = |pid: u32| {
+        panes
+            .iter()
+            .find(|pane| pane.pid == pid)
+            .map(rex::Session::pane)
+    };
     let mut ties = Vec::new();
     if let claude::Detection::Sessions(sessions) = claude {
         ties.extend(
             sessions
                 .into_iter()
                 .filter(|s| {
-                    matches!(s.reach, claude::Reach::Ready { .. })
-                        || folders.iter().any(|folder| {
-                            paths::is_within(&paths::normalize(&s.cwd), &paths::normalize(folder))
-                        })
+                    if folders.is_empty() {
+                        matches!(s.reach, claude::Reach::Ready { .. }) || in_rex(s.pid).is_some()
+                    } else {
+                        in_folders(&s.cwd, folders)
+                    }
                 })
                 .map(|s| SessionChoice {
+                    channel: matches!(s.reach, claude::Reach::Ready { .. }),
+                    rex: in_rex(s.pid),
                     unavailable: match s.reach {
+                        _ if in_rex(s.pid).is_some() => None,
                         claude::Reach::Ready { .. } => None,
                         claude::Reach::MissingFlag => {
                             Some("Start with the onlydiffs channel to send messages")
@@ -185,13 +227,32 @@ pub async fn session_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
                 }),
         );
     }
+    for pane in panes.iter().filter(|pane| in_folders(&pane.cwd, folders)) {
+        if !ties.iter().any(|choice: &SessionChoice| choice.tie.pid == pane.pid) {
+            ties.push(SessionChoice {
+                unavailable: None,
+                channel: false,
+                rex: Some(pane.pane()),
+                tie: Tie {
+                    agent: Agent::Claude,
+                    pid: pane.pid,
+                    cwd: pane.cwd.clone(),
+                    title: pane.session_label.clone(),
+                },
+            });
+        }
+    }
     if let codex::Detection::Sessions(sessions) = codex {
         ties.extend(
             sessions
                 .into_iter()
-                .filter(|s| matches!(s.reach, codex::Reach::Ready { .. }))
+                .filter(|s| {
+                    matches!(s.reach, codex::Reach::Ready { .. }) && in_folders(&s.cwd, folders)
+                })
                 .map(|s| SessionChoice {
                     unavailable: None,
+                    channel: true,
+                    rex: None,
                     tie: Tie {
                         agent: Agent::Codex,
                         pid: s.pid,
@@ -201,14 +262,6 @@ pub async fn session_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
                 }),
         );
     }
-    ties.sort_by_key(|choice| {
-        !folders.iter().any(|folder| {
-            paths::is_within(
-                &paths::normalize(&choice.tie.cwd),
-                &paths::normalize(folder),
-            )
-        })
-    });
     ties
 }
 
@@ -275,6 +328,30 @@ pub async fn deliver_to(tie: &Tie, message: &str) -> Result<String, String> {
     Ok(format!("{} · {}", tie.agent.name(), tie.folder()))
 }
 
+/// Sends `message` to the chosen session: over its channel when that is up, since the
+/// channel says whether it arrived, and otherwise typed into its Rex pane.
+pub async fn deliver_choice(choice: &SessionChoice, message: &str) -> Result<String, String> {
+    if choice.channel {
+        return deliver_to(&choice.tie, message).await;
+    }
+    let Some(pane) = &choice.rex else {
+        return Err(choice
+            .unavailable
+            .unwrap_or("This session can't take messages.")
+            .to_owned());
+    };
+    let agent = match choice.tie.agent {
+        Agent::Claude => rex::Agent::Claude,
+        Agent::Codex => rex::Agent::Codex,
+    };
+    rex::send(pane, agent, choice.tie.pid, message).await?;
+    Ok(format!(
+        "{} · {} (typed in Rex)",
+        choice.tie.agent.name(),
+        choice.tie.folder()
+    ))
+}
+
 /// Sends `message` to `agent`'s session in `root`, checking again first: the
 /// session the footer showed a few seconds ago may have quit since. Resolves
 /// with a description of where it went.
@@ -312,6 +389,17 @@ mod tests {
             removed,
             text: "    a * b".into(),
         }
+    }
+
+    #[test]
+    fn only_sessions_in_a_project_folder_count() {
+        let folders = [PathBuf::from("/Users/me/app"), PathBuf::from("/Users/me/lib")];
+        assert!(in_folders(Path::new("/Users/me/app"), &folders));
+        assert!(in_folders(Path::new("/Users/me/lib/src"), &folders));
+        assert!(!in_folders(Path::new("/Users/me/application"), &folders));
+        assert!(!in_folders(Path::new("/Users/me"), &folders));
+        assert!(!in_folders(Path::new("/Users/other"), &folders));
+        assert!(in_folders(Path::new("/anywhere"), &[]));
     }
 
     #[test]

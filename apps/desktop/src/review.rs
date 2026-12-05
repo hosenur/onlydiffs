@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use onlydiffs_core::contract::{FileChange, RepoDiff};
 use onlydiffs_core::services::repository::Repository;
 use tokio::runtime::Runtime;
 
 use crate::engine::{self, FileDiff};
+use crate::syntax::{self, Highlights};
 
 pub fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -38,9 +39,36 @@ pub fn load_repo(root: &str) -> Result<RepoDiff, String> {
         .map_err(|error| error.message().to_owned())
 }
 
+/// A text diff, with each side highlighted whole so a line inside a block comment or a
+/// string is coloured as part of it.
+pub struct Text {
+    pub diff: FileDiff,
+    pub old: Option<Arc<Highlights>>,
+    pub new: Option<Arc<Highlights>>,
+}
+
+impl std::ops::Deref for Text {
+    type Target = FileDiff;
+
+    fn deref(&self) -> &FileDiff {
+        &self.diff
+    }
+}
+
 pub enum Patch {
-    Text(FileDiff),
+    Text(Text),
     Binary,
+}
+
+impl Patch {
+    /// A diff drawn without syntax colours.
+    pub fn plain(diff: FileDiff) -> Self {
+        Self::Text(Text {
+            diff,
+            old: None,
+            new: None,
+        })
+    }
 }
 
 pub fn load_patch(root: &Path, file: &FileChange) -> Result<Patch, String> {
@@ -59,11 +87,14 @@ pub fn load_patch(root: &Path, file: &FileChange) -> Result<Patch, String> {
             file.staged,
         ))
         .map_err(|error| error.message().to_owned())?;
-    Ok(Patch::Text(engine::diff_texts(
-        contents.old_contents.as_deref().unwrap_or_default(),
-        contents.new_contents.as_deref().unwrap_or_default(),
-        engine::CONTEXT_LINES,
-    )))
+    let old = contents.old_contents.as_deref().unwrap_or_default();
+    let new = contents.new_contents.as_deref().unwrap_or_default();
+    let old_path = file.old_path.as_deref().unwrap_or(&file.path);
+    Ok(Patch::Text(Text {
+        diff: engine::diff_texts(old, new, engine::CONTEXT_LINES),
+        old: syntax::highlight(old_path, old),
+        new: syntax::highlight(&file.path, new),
+    }))
 }
 
 #[cfg(test)]

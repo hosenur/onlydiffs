@@ -1,6 +1,6 @@
 [package]
 name = "onlydiffs"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 publish = false
 autoexamples = false
@@ -14,14 +14,33 @@ path = "src/main.rs"
 [dependencies]
 onlydiffs-core = { path = "../../crates/core" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "1b97903f6cc3bfe1fb316111a554648709b19898", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1b97903f6cc3bfe1fb316111a554648709b19898", default-features = false }
 imara-diff = { version = "0.2", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+# Syntax highlighting (src/syntax), the same grammars GPUI used.
+tree-sitter = "0.26"
+tree-sitter-language = ">=0.1.5, <0.1.8"
+tree-sitter-rust = "0.24"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-go = "0.25"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "process"] }
+# The updater (src/update.rs): GitHub's release list, the archive, and its minisign signature.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+semver = "1"
+minisign-verify = "0.2"
+base64 = "0.22"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 notify = "8"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# Signs test archives the way `tauri signer sign` does.
+minisign = "0.7"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "1b97903f6cc3bfe1fb316111a554648709b19898" }

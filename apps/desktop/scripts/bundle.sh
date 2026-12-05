@@ -2,8 +2,8 @@
 # Builds the Rune desktop app as a macOS bundle plus the archive the updater
 # downloads:
 #
-#   target/release/bundle/onlydiffs-native.app
-#   target/release/bundle/onlydiffs-native-<arch>.app.tar.gz
+#   target/release/bundle/onlydiffs.app
+#   target/release/bundle/onlydiffs-<arch>.app.tar.gz
 #
 # With TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) set, it also writes the
 # archive's `.sig`, using the Tauri CLI as a standalone signer. Without a `.sig`
@@ -21,7 +21,7 @@ arch=$(uname -m)
 cargo build --locked --release
 
 out=target/release/bundle
-app="$out/onlydiffs-native.app"
+app="$out/onlydiffs.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/onlydiffs "$app/Contents/MacOS/onlydiffs"
@@ -35,7 +35,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>onlydiffs</string>
   <key>CFBundleDisplayName</key><string>onlydiffs</string>
   <key>CFBundleExecutable</key><string>onlydiffs</string>
-  <key>CFBundleIdentifier</key><string>dev.hosenur.onlydiffs.native</string>
+  <key>CFBundleIdentifier</key><string>dev.hosenur.onlydiffs</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
@@ -56,9 +56,9 @@ codesign --verify --deep --strict "$app"
 reported=$("$app/Contents/MacOS/onlydiffs" --version)
 [ "$reported" = "$version" ] || { echo "the bundle reports $reported, Cargo.toml says $version" >&2; exit 1; }
 
-archive="$out/onlydiffs-native-$arch.app.tar.gz"
+archive="$out/onlydiffs-$arch.app.tar.gz"
 rm -f "$archive" "$archive.sig"
-tar -czf "$archive" -C "$out" onlydiffs-native.app
+tar -czf "$archive" -C "$out" onlydiffs.app
 
 if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
   bunx --package @tauri-apps/cli@2.11.4 tauri signer sign "$here/$archive"

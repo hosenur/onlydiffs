@@ -16,15 +16,20 @@ onlydiffs projects rename PROJECT NEW_NAME
 onlydiffs projects remove PROJECT
 onlydiffs sessions [FOLDER ...]
 onlydiffs rex-sessions
+onlydiffs check-update
 
 PROJECT is a project ID or an unambiguous name. Removing a project or folder never touches the folders on disk.
-`sessions` lists the Claude Code sessions the app can message, those in FOLDERs first.
-`rex-sessions` lists Claude Code, Codex and OpenCode running directly in local Rex panes.";
+`sessions` lists the Claude Code sessions working in FOLDERs, or every reachable one when none are given.
+`rex-sessions` lists Claude Code, Codex and OpenCode running directly in local Rex panes.
+`check-update` says whether a newer release is out, without installing it.";
 
 pub fn run(args: Vec<String>) -> Option<i32> {
     if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Some(0);
+    }
+    if matches!(args.as_slice(), [command] if command == "check-update") {
+        return Some(crate::update::check_from_cli());
     }
     if args.first().map(String::as_str) == Some("sessions") {
         let folders: Vec<_> = args[1..].iter().map(std::path::PathBuf::from).collect();
@@ -38,6 +43,8 @@ pub fn run(args: Vec<String>) -> Option<i32> {
                     "cwd": choice.tie.cwd,
                     "name": choice.tie.title,
                     "reachable": choice.unavailable.is_none(),
+                    "route": choice.route(),
+                    "rex_block": choice.rex.as_ref().map(|pane| &pane.block_id),
                     "unavailable": choice.unavailable,
                 })
             })
