@@ -250,15 +250,22 @@ export function AppComposer({ reference, shown, statuses, onClose, onSent }: App
 
   async function send() {
     if (!reference || !canSend) return
+    const sentReference = reference
     setIsSending(true)
     setError(null)
     try {
       // The full path, not the shortened label on screen — the agent has to be
       // able to open the file. Same for the images: what crosses is where they
       // landed on the repository's own machine.
-      await deliver(agent, composeMessage(reference, draft, images.paths))
-      onSent(agent, reference)
-      onClose()
+      await deliver(agent, composeMessage(sentReference, draft, images.paths))
+      // The user may have clicked another line while this request was away.
+      // That new target stays open, but the text and images already sent with
+      // the old one must not look like an unsent draft for the new one.
+      if (previous.current && previous.current !== sentReference) {
+        setMessage('')
+        images.clear()
+      }
+      onSent(agent, sentReference)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {

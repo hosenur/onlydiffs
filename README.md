@@ -106,8 +106,9 @@ the daemon's socket, the threads it holds, and the process table that says a
 session is actually running are all on *that* machine. So the agent asks the
 daemon there, matches the thread's working directory against the repository
 root there, and queues the message there. The session has to have been started
-against the daemon with the repository named, `codex --remote unix:// -C "$PWD"`,
-which is what the composer tells you when it has not.
+against the daemon with the repository named. Run `codex app-server daemon start`
+first, then `codex --remote unix:// -C "$PWD"`. The composer offers both steps
+as one command when there is no session.
 
 Images pasted into the composer follow the repository for the same reason. The
 bytes cross the connection once, the agent writes them into the repository's git

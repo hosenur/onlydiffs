@@ -99,7 +99,7 @@ describe('connectHint', () => {
     // part of it: a `--remote` session started without it is filed under the
     // daemon's directory, not the repository's.
     expect(connectHint('codex', undelivered)?.command).toBe(
-      'codex resume --last --remote unix:// -C "$PWD"'
+      'codex app-server daemon start && codex resume --last --remote unix:// -C "$PWD"'
     )
   })
 
@@ -117,7 +117,9 @@ describe('connectHint', () => {
     expect(connectHint('claude', absent)?.command).toBe(
       'claude --dangerously-load-development-channels server:onlydiffs'
     )
-    expect(connectHint('codex', absent)?.command).toBe('codex --remote unix:// -C "$PWD"')
+    expect(connectHint('codex', absent)?.command).toBe(
+      'codex app-server daemon start && codex --remote unix:// -C "$PWD"'
+    )
     expect(connectHint('opencode', absent)?.command).toBe('opencode')
     expect(connectHint('claude', absent)?.text).toContain('No Claude Code session')
   })

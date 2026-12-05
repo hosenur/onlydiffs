@@ -41,6 +41,8 @@ interface LineReferenceValue {
   reference: LineReference | null
   select: (path: string, line: ClickedLine) => void
   clear: () => void
+  /** A completed send may dismiss only the line it actually sent. */
+  clearIfCurrent: (reference: LineReference) => void
 }
 
 const LineReferenceContext = createContext<LineReferenceValue | null>(null)
@@ -63,10 +65,13 @@ export function LineReferenceProvider({ children }: { children: React.ReactNode 
   }, [])
 
   const clear = useCallback(() => setReference(null), [])
+  const clearIfCurrent = useCallback((sent: LineReference) => {
+    setReference((current) => (current === sent ? null : current))
+  }, [])
 
   const value = useMemo<LineReferenceValue>(
-    () => ({ reference, select, clear }),
-    [reference, select, clear]
+    () => ({ reference, select, clear, clearIfCurrent }),
+    [reference, select, clear, clearIfCurrent]
   )
 
   return <LineReferenceContext value={value}>{children}</LineReferenceContext>

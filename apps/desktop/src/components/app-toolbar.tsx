@@ -61,7 +61,7 @@ interface AppToolbarProps {
 
 export function AppToolbar({ files, repoPath }: AppToolbarProps) {
   const statuses = useAgentStatus()
-  const { reference, clear } = useLineReference()
+  const { reference, clear, clearIfCurrent } = useLineReference()
   // The composer animates out, so it outlives the reference that opened it.
   const shown = useRetained(reference)
   const { offer } = useUpdate()
@@ -101,7 +101,10 @@ export function AppToolbar({ files, repoPath }: AppToolbarProps) {
             shown={shown}
             statuses={statuses}
             onClose={clear}
-            onSent={sent.announce}
+            onSent={(agent, sentReference) => {
+              sent.announce(agent, sentReference)
+              clearIfCurrent(sentReference)
+            }}
           />
         </div>
       )}

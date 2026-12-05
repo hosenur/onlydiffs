@@ -1,14 +1,11 @@
-//! From the capture names a grammar's rules use to the colours Catppuccin
-//! gives them.
+//! From grammar capture names to Vesper's syntax colours.
 //!
 //! Highlighting stores a `HighlightId` — a slot in `KEYS` — not a colour, so
-//! the same result draws in Mocha or Latte without highlighting again.
-//! Colours follow Catppuccin's style guide
-//! (https://github.com/catppuccin/catppuccin/blob/main/docs/style-guide.md).
+//! the same result can be drawn without highlighting again.
 
 use gpui::{FontStyle, HighlightStyle, Hsla};
 
-use crate::theme::{IconFlavour, hex};
+use crate::theme::{IconFlavour, hex, hex_alpha};
 
 /// A slot in `KEYS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,86 +45,25 @@ pub fn key(id: HighlightId) -> &'static str {
     KEYS[id.0 as usize]
 }
 
-/// Catppuccin's accents for one flavour.
-struct Accents {
-    rosewater: u32,
-    pink: u32,
-    mauve: u32,
-    red: u32,
-    maroon: u32,
-    peach: u32,
-    yellow: u32,
-    green: u32,
-    teal: u32,
-    sky: u32,
-    blue: u32,
-    lavender: u32,
-    text: u32,
-    overlay2: u32,
-}
-
-const MOCHA: Accents = Accents {
-    rosewater: 0xf5e0dc,
-    pink: 0xf5c2e7,
-    mauve: 0xcba6f7,
-    red: 0xf38ba8,
-    maroon: 0xeba0ac,
-    peach: 0xfab387,
-    yellow: 0xf9e2af,
-    green: 0xa6e3a1,
-    teal: 0x94e2d5,
-    sky: 0x89dceb,
-    blue: 0x89b4fa,
-    lavender: 0xb4befe,
-    text: 0xcdd6f4,
-    overlay2: 0x9399b2,
-};
-
-const LATTE: Accents = Accents {
-    rosewater: 0xdc8a78,
-    pink: 0xea76cb,
-    mauve: 0x8839ef,
-    red: 0xd20f39,
-    maroon: 0xe64553,
-    peach: 0xfe640b,
-    yellow: 0xdf8e1d,
-    green: 0x40a02b,
-    teal: 0x179299,
-    sky: 0x04a5e5,
-    blue: 0x1e66f5,
-    lavender: 0x7287fd,
-    text: 0x4c4f69,
-    overlay2: 0x7c7f93,
-};
-
-/// How `id` is drawn in the theme's flavour.
-pub fn style(id: HighlightId, flavour: IconFlavour) -> HighlightStyle {
-    let c = match flavour {
-        IconFlavour::Mocha => &MOCHA,
-        IconFlavour::Latte => &LATTE,
-    };
+/// How `id` is drawn in Vesper. The icon asset set does not affect syntax.
+pub fn style(id: HighlightId, _flavour: IconFlavour) -> HighlightStyle {
     let color = match key(id) {
-        "keyword" => c.mauve,
-        "string" => c.green,
-        "string.special" | "escape" => c.pink,
-        "comment" => c.overlay2,
-        "number" | "boolean" | "constant" | "constant.builtin" => c.peach,
-        "operator" => c.sky,
-        "punctuation" => c.overlay2,
-        "function" => c.blue,
-        "function.builtin" => c.red,
-        "function.macro" => c.rosewater,
-        "type" | "constructor" | "module" => c.yellow,
-        "type.builtin" => c.yellow,
-        "attribute" => c.yellow,
-        "property" => c.lavender,
-        "label" | "tag" => c.blue,
-        "variable.builtin" => c.red,
-        "variable.parameter" => c.maroon,
-        "embedded" => c.text,
-        _ => c.teal,
+        "keyword" | "operator" | "punctuation" | "variable.builtin" => 0xa0a0a0,
+        "comment" => 0x8b8b8b,
+        "string" | "string.special" => 0x99ffe4,
+        "escape" => 0xa0a0a0,
+        "number" | "boolean" | "constant" | "constant.builtin" => 0xffc799,
+        "function" | "function.macro" | "type" | "constructor" | "module" | "type.builtin"
+        | "attribute" | "label" | "tag" => 0xffc799,
+        "function.builtin" => 0xff8080,
+        "property" | "variable.parameter" | "embedded" => 0xffffff,
+        _ => 0xffffff,
     };
-    let color: Hsla = hex(color);
+    let color: Hsla = if key(id) == "comment" {
+        hex_alpha(color, 0x94 as f32 / 255.)
+    } else {
+        hex(color)
+    };
     HighlightStyle {
         color: Some(color),
         font_style: (key(id) == "comment").then_some(FontStyle::Italic),

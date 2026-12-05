@@ -36,13 +36,15 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// What a user runs to open a session this app can reach. `-C` is not
 /// optional: a `--remote` session without it is filed under the daemon's own
 /// working directory, and no repository matches that.
-pub const START_COMMAND: &str = "codex --remote unix:// -C \"$PWD\"";
+pub const START_COMMAND: &str =
+    "codex app-server daemon start && codex --remote unix:// -C \"$PWD\"";
 
 /// The same, for a session that already exists and needs reattaching.
-pub const RESUME_COMMAND: &str = "codex resume --last --remote unix:// -C \"$PWD\"";
+pub const RESUME_COMMAND: &str =
+    "codex app-server daemon start && codex resume --last --remote unix:// -C \"$PWD\"";
 
 const NO_SESSION_MESSAGE: &str =
-    "No Codex session is running in this repository. Open one there with `codex --remote unix:// -C \"$PWD\"`.";
+    "No Codex session is running in this repository. Start the daemon and open one there with `codex app-server daemon start && codex --remote unix:// -C \"$PWD\"`.";
 
 /// A session is running but cannot be reached.
 ///
@@ -51,7 +53,7 @@ const NO_SESSION_MESSAGE: &str =
 /// lie the user can see through — their session is right in front of them.
 const NOT_CONNECTED_MESSAGE: &str = concat!(
     "A Codex session is running here but is not attached to Codex's shared daemon under this repository. ",
-    "Close it, then run `codex resume --last --remote unix:// -C \"$PWD\"` so OnlyDiffs can reach it."
+    "Close it, then run `codex app-server daemon start && codex resume --last --remote unix:// -C \"$PWD\"` so OnlyDiffs can reach it."
 );
 
 /// Hands a user-authored message to the Codex session working in this
@@ -184,6 +186,7 @@ mod tests {
         for command in [START_COMMAND, RESUME_COMMAND, NO_SESSION_MESSAGE, NOT_CONNECTED_MESSAGE] {
             assert!(command.contains("-C \"$PWD\""), "{command}");
             assert!(command.contains("--remote unix://"), "{command}");
+            assert!(command.contains("codex app-server daemon start &&"), "{command}");
         }
     }
 }

@@ -43,12 +43,13 @@ export interface AgentStatus {
 /** What a user runs to make a Claude Code session reachable. */
 export const CLAUDE_START_COMMAND = 'claude --dangerously-load-development-channels server:onlydiffs'
 
-/** What a user runs to open a Codex session this app can reach. Matches
- *  `START_COMMAND` in `codex_channel.rs`. */
-export const CODEX_START_COMMAND = 'codex --remote unix:// -C "$PWD"'
+/** Starting the shared daemon is idempotent; a fresh installation needs it
+ *  before a remote TUI can connect. Matches `START_COMMAND` in `codex_channel.rs`. */
+export const CODEX_START_COMMAND = 'codex app-server daemon start && codex --remote unix:// -C "$PWD"'
 
 /** What a user runs to reattach a running Codex session so it can be reached. */
-export const CODEX_RESUME_COMMAND = 'codex resume --last --remote unix:// -C "$PWD"'
+export const CODEX_RESUME_COMMAND =
+  'codex app-server daemon start && codex resume --last --remote unix:// -C "$PWD"'
 
 /** What a user runs to open an OpenCode session. */
 export const OPENCODE_START_COMMAND = 'opencode'
@@ -124,12 +125,18 @@ export function connectHint(agent: Agent, status: AgentStatus | null): ConnectHi
           ? CODEX_START_COMMAND
           : OPENCODE_START_COMMAND
     const name = agent === 'claude' ? 'Claude Code' : AGENT_NAMES[agent]
-    return { text: `No ${name} session in this repository. Start one there with:`, command }
+    return {
+      text:
+        agent === 'codex'
+          ? 'No Codex session in this repository. Start its daemon and a session there with:'
+          : `No ${name} session in this repository. Start one there with:`,
+      command,
+    }
   }
 
   if (agent === 'codex') {
     return {
-      text: 'Codex is running outside its shared daemon. Close it, then run:',
+      text: 'Codex is not connected to its shared daemon. Close the session, then run:',
       command: CODEX_RESUME_COMMAND,
     }
   }
