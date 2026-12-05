@@ -58,6 +58,15 @@ pub fn claude(detection: Option<&claude::Detection>) -> Summary {
                 .iter()
                 .filter(|s| matches!(s.reach, Reach::Ready { .. }))
                 .collect();
+            if ready.len() > 1 {
+                return Summary {
+                    tone: Tone::Connected,
+                    label: format!("Claude · {} sessions", ready.len()),
+                    detail:
+                        "Choose a Claude session before sending. Click to switch sessions later."
+                            .into(),
+                };
+            }
             if let Some(first) = ready.first() {
                 let activity = match first.activity {
                     Activity::Busy => " · working",
@@ -219,6 +228,21 @@ mod tests {
     }
 
     #[test]
+    fn multiple_claude_sessions_require_a_choice() {
+        let first = claude_session(claude::Reach::Ready {
+            socket: PathBuf::from("/one"),
+        });
+        let mut second = claude_session(claude::Reach::Ready {
+            socket: PathBuf::from("/two"),
+        });
+        second.pid = 2;
+        let detection = claude::Detection::Sessions(vec![first, second]);
+        let summary = claude(Some(&detection));
+        assert_eq!(summary.label, "Claude · 2 sessions");
+        assert!(summary.detail.contains("Choose"));
+    }
+
+    #[test]
     fn a_session_without_the_flag_is_unreachable_and_says_how_to_fix_it() {
         let detection =
             claude::Detection::Sessions(vec![claude_session(claude::Reach::MissingFlag)]);
@@ -241,36 +265,61 @@ mod tests {
     }
 
     fn s(tone: Tone) -> Summary {
-        Summary { tone, label: String::new(), detail: format!("{tone:?}") }
+        Summary {
+            tone,
+            label: String::new(),
+            detail: format!("{tone:?}"),
+        }
     }
 
     #[test]
     fn connected_hides_the_other_agent() {
-        let o = overall(&[(Agent::Claude, s(Tone::Connected)), (Agent::Codex, s(Tone::Off))]);
-        assert_eq!(o, Overall::Connected(vec![(Agent::Claude, "Connected".into())]));
+        let o = overall(&[
+            (Agent::Claude, s(Tone::Connected)),
+            (Agent::Codex, s(Tone::Off)),
+        ]);
+        assert_eq!(
+            o,
+            Overall::Connected(vec![(Agent::Claude, "Connected".into())])
+        );
     }
 
     #[test]
     fn both_connected_shows_both() {
-        let o = overall(&[(Agent::Claude, s(Tone::Connected)), (Agent::Codex, s(Tone::Connected))]);
+        let o = overall(&[
+            (Agent::Claude, s(Tone::Connected)),
+            (Agent::Codex, s(Tone::Connected)),
+        ]);
         assert!(matches!(o, Overall::Connected(v) if v.len() == 2));
     }
 
     #[test]
     fn unreachable_wins_over_nothing_running() {
-        let o = overall(&[(Agent::Claude, s(Tone::Off)), (Agent::Codex, s(Tone::Unreachable))]);
+        let o = overall(&[
+            (Agent::Claude, s(Tone::Off)),
+            (Agent::Codex, s(Tone::Unreachable)),
+        ]);
         assert_eq!(o, Overall::Unreachable("Codex: Unreachable".into()));
     }
 
     #[test]
     fn nothing_running_is_none_connected() {
-        let o = overall(&[(Agent::Claude, s(Tone::Off)), (Agent::Codex, s(Tone::Error))]);
-        assert_eq!(o, Overall::NoneConnected("Claude: Off\n\nCodex: Error".into()));
+        let o = overall(&[
+            (Agent::Claude, s(Tone::Off)),
+            (Agent::Codex, s(Tone::Error)),
+        ]);
+        assert_eq!(
+            o,
+            Overall::NoneConnected("Claude: Off\n\nCodex: Error".into())
+        );
     }
 
     #[test]
     fn still_checking_says_nothing_yet() {
-        let o = overall(&[(Agent::Claude, s(Tone::Pending)), (Agent::Codex, s(Tone::Off))]);
+        let o = overall(&[
+            (Agent::Claude, s(Tone::Pending)),
+            (Agent::Codex, s(Tone::Off)),
+        ]);
         assert_eq!(o, Overall::Checking);
     }
 }

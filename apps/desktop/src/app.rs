@@ -4,33 +4,43 @@
 //! system font for the chrome and a monospace font for code.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, actions, div, prelude::FluentBuilder, px,
-    relative, svg, uniform_list, anchored, deferred, point, Corner, ScrollHandle, UniformListScrollHandle,
+    AppContext, Context, Corner, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window,
+    actions, anchored, deferred, div, point, prelude::FluentBuilder, px, relative, svg,
+    uniform_list,
 };
 use onlydiffs_core::contract::{ChangeStatus, FileChange, RepoDiff};
 use onlydiffs_core::services::repository::Repository;
 use onlydiffs_core::services::watcher::RepoWatcher;
 
 use crate::agents::summary::{self, Summary, Tone};
-use crate::agents::{self, Agent, LineReference, Tie, claude, codex};
+use crate::agents::{self, Agent, LineReference, SessionChoice, Tie, claude, codex};
 use crate::engine::{self, FileDiff, Line, Row, RowKind};
 use crate::runtime;
 use crate::tabs::Tabs;
-use crate::theme::Palette;
 use crate::text_input::{InputColors, TextInput};
+use crate::theme::Palette;
 
 actions!(composer, [SendMessage, CloseComposer]);
 actions!(agent_menu, [CloseAgentMenu]);
 actions!(context_menu, [CloseContextMenu]);
 actions!(
     project_panel,
-    [SelectNext, SelectPrevious, CollapseSelected, ExpandSelected, CollapseAll, ExpandAll, OpenSelected]
+    [
+        SelectNext,
+        SelectPrevious,
+        CollapseSelected,
+        ExpandSelected,
+        CollapseAll,
+        ExpandAll,
+        OpenSelected
+    ]
 );
 actions!(
     pane,
@@ -112,7 +122,7 @@ struct ContextMenu {
 enum MenuPage {
     Main,
     /// Sessions in other folders to tie this window to.
-    Pick(Load<Vec<Tie>>),
+    Pick(Load<Vec<SessionChoice>>),
 }
 
 /// A file open in a tab.
@@ -132,7 +142,9 @@ impl Syntax {
             _ => (&self.new, line.new_number),
         };
         let lines = &side.as_ref()?.lines;
-        lines.get(number?.checked_sub(1)? as usize).map(Vec::as_slice)
+        lines
+            .get(number?.checked_sub(1)? as usize)
+            .map(Vec::as_slice)
     }
 }
 
@@ -205,10 +217,12 @@ pub struct OnlyDiffs {
     palette: Palette,
     /// The latest agent checks; `None` until the first one finishes.
     claude: Option<claude::Detection>,
+    project_folders: Vec<PathBuf>,
     codex: Option<codex::Detection>,
     /// A check is in flight. The timer and window focus both start checks,
     /// and this keeps them from piling up when one is slow.
     checking_agents: bool,
+    agent_check_generation: u64,
     composer: Option<Composer>,
     /// The agent last sent to, offered first next time while it is connected.
     preferred_agent: Agent,
@@ -292,6 +306,7 @@ impl OnlyDiffs {
                 cx.background_executor().timer(AGENT_POLL).await;
             }
         });
+        let project_folders = vec![repo.root().to_path_buf()];
         let mut this = Self {
             repo,
             diff: Load::Loading,
@@ -310,8 +325,10 @@ impl OnlyDiffs {
             focus: cx.focus_handle(),
             palette: Palette::current(window.appearance(), cx),
             claude: None,
+            project_folders,
             codex: None,
             checking_agents: false,
+            agent_check_generation: 0,
             composer: None,
             preferred_agent: Agent::Claude,
             sent_note: None,
@@ -331,7 +348,8 @@ impl OnlyDiffs {
             _agent_poll: agent_poll,
             visible: true,
             _settings: cx.observe_global::<crate::settings::Settings>(|_, cx| cx.notify()),
-            _updater: crate::update::entity(cx).map(|updater| cx.observe(&updater, |_, _, cx| cx.notify())),
+            _updater: crate::update::entity(cx)
+                .map(|updater| cx.observe(&updater, |_, _, cx| cx.notify())),
             _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             reloading: false,
             reload_again: false,
@@ -354,6 +372,17 @@ impl OnlyDiffs {
         }
     }
 
+    pub fn set_project_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.project_folders == folders {
+            return;
+        }
+        self.project_folders = folders;
+        self.agent_check_generation += 1;
+        self.claude = None;
+        self.check_agents(cx);
+        cx.notify();
+    }
+
     /// Gives this project's window keyboard focus.
     pub fn focus(&self, window: &mut Window, _: &mut Context<Self>) {
         window.focus(&self.focus);
@@ -364,7 +393,9 @@ impl OnlyDiffs {
             return;
         }
         self.checking_agents = true;
+        let generation = self.agent_check_generation;
         let root = self.repo.root().to_path_buf();
+        let folders = self.project_folders.clone();
         let tie = self.tie.clone();
         cx.spawn(async move |this, cx| {
             let checked_tie = tie.clone();
@@ -375,19 +406,47 @@ impl OnlyDiffs {
                         None => true,
                     }
                 };
-                tokio::join!(claude::detect(&root), codex::detect(&root), alive)
+                let claude = claude::detect_all().await;
+                let claude = match claude {
+                    claude::Detection::Sessions(sessions) => claude::Detection::Sessions(
+                        sessions
+                            .into_iter()
+                            .filter(|session| {
+                                folders.iter().any(|folder| {
+                                    onlydiffs_core::services::paths::is_within(
+                                        &onlydiffs_core::services::paths::normalize(&session.cwd),
+                                        &onlydiffs_core::services::paths::normalize(folder),
+                                    )
+                                })
+                            })
+                            .collect(),
+                    ),
+                    other => other,
+                };
+                let (codex, alive) = tokio::join!(codex::detect(&root), alive);
+                (claude, codex, alive)
             })
             .await;
             this.update(cx, |this, cx| {
                 this.checking_agents = false;
+                if this.agent_check_generation != generation {
+                    this.check_agents(cx);
+                    return;
+                }
                 let result = result.map(|(claude, codex, alive)| {
                     // Let go of a tied session that has quit — unless the
                     // user tied to another one while this check ran.
-                    if !alive && this.tie == tie
+                    if !alive
+                        && this.tie == tie
                         && let Some(gone) = this.tie.take()
                     {
                         this.show_sent_note(
-                            format!("The {} session in {} ended.", gone.agent.name(), gone.folder()).into(),
+                            format!(
+                                "The {} session in {} ended.",
+                                gone.agent.name(),
+                                gone.folder()
+                            )
+                            .into(),
                             cx,
                         );
                     }
@@ -452,7 +511,12 @@ impl OnlyDiffs {
 
     /// Opens the composer on `reference`, or moves an open one to it while
     /// keeping what has been typed.
-    fn open_composer(&mut self, reference: LineReference, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_composer(
+        &mut self,
+        reference: LineReference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match &mut self.composer {
             Some(composer) => {
                 composer.reference = reference;
@@ -473,7 +537,9 @@ impl OnlyDiffs {
         }
         if let Some(composer) = &self.composer {
             let placeholder = placeholder(composer.agent, &composer.reference);
-            composer.input.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+            composer
+                .input
+                .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
             window.focus(&composer.input.focus_handle(cx));
         }
         cx.notify();
@@ -486,7 +552,9 @@ impl OnlyDiffs {
         composer.agent = agent;
         composer.error = None;
         let placeholder = placeholder(agent, &composer.reference);
-        composer.input.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+        composer
+            .input
+            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
         window.focus(&composer.input.focus_handle(cx));
         cx.notify();
     }
@@ -497,7 +565,37 @@ impl OnlyDiffs {
         cx.notify();
     }
 
-    fn send_message(&mut self, _: &SendMessage, _: &mut Window, cx: &mut Context<Self>) {
+    fn send_message(&mut self, _: &SendMessage, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_agent = match &self.composer {
+            Some(composer) if !composer.sending => composer.agent,
+            _ => return,
+        };
+        if selected_agent == Agent::Claude && self.tied(Agent::Claude).is_none() {
+            let ready = match &self.claude {
+                Some(claude::Detection::Sessions(sessions)) => sessions
+                    .iter()
+                    .filter(|session| matches!(session.reach, claude::Reach::Ready { .. }))
+                    .count(),
+                _ => 0,
+            };
+            if ready > 1 {
+                self.open_session_picker(window, cx);
+                return;
+            }
+            if ready == 0 {
+                let detail = self.summary(Agent::Claude).detail;
+                if let Some(composer) = &mut self.composer {
+                    composer.error = Some(if detail.is_empty() {
+                        "Checking Claude sessions…".into()
+                    } else {
+                        detail.into()
+                    });
+                }
+                self.check_agents(cx);
+                cx.notify();
+                return;
+            }
+        }
         let Some(composer) = &mut self.composer else {
             return;
         };
@@ -506,7 +604,31 @@ impl OnlyDiffs {
         }
         let agent = composer.agent;
         let root = self.repo.root().to_path_buf();
-        let tie = self.tie.clone().filter(|tie| tie.agent == agent);
+        let tie = self
+            .tie
+            .clone()
+            .filter(|tie| tie.agent == agent)
+            .or_else(|| {
+                if agent != Agent::Claude {
+                    return None;
+                }
+                let Some(claude::Detection::Sessions(sessions)) = &self.claude else {
+                    return None;
+                };
+                let mut ready = sessions
+                    .iter()
+                    .filter(|session| matches!(session.reach, claude::Reach::Ready { .. }));
+                let session = ready.next()?;
+                if ready.next().is_some() {
+                    return None;
+                }
+                Some(Tie {
+                    agent,
+                    pid: session.pid,
+                    cwd: session.cwd.clone(),
+                    title: session.name.clone(),
+                })
+            });
         // A session in another folder gets the full path.
         let message = agents::compose_message(
             &composer.reference,
@@ -522,19 +644,26 @@ impl OnlyDiffs {
             let result = runtime::run(async move {
                 match tie {
                     Some(tie) => agents::deliver_to(&tie, &message).await,
+                    None if agent == Agent::Claude => {
+                        Err("Choose a Claude session before sending.".into())
+                    }
                     None => agents::deliver(agent, &root, &message).await,
                 }
             })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
             this.update(cx, |this, cx| {
                 match result {
                     Ok(target) => {
                         this.preferred_agent = agent;
                         // Only close the composer if it still holds the line
                         // that was sent; the user may have moved on to another.
-                        if this.composer.as_ref().is_some_and(|c| c.reference == reference) {
+                        if this
+                            .composer
+                            .as_ref()
+                            .is_some_and(|c| c.reference == reference)
+                        {
                             this.composer = None;
                         } else if let Some(composer) = &mut this.composer {
                             composer.sending = false;
@@ -585,12 +714,18 @@ impl OnlyDiffs {
     fn render_composer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let composer = self.composer.as_ref()?;
         let palette = self.palette;
-        composer.input.update(cx, |input, _| input.set_colors(self.input_colors()));
+        composer
+            .input
+            .update(cx, |input, _| input.set_colors(self.input_colors()));
         let selected_summary = self.summary(composer.agent);
 
         let agent_buttons = Agent::ALL.into_iter().map(|agent| {
             let summary = self.summary(agent);
-            let tone = if self.tied(agent).is_some() { Tone::Connected } else { summary.tone };
+            let tone = if self.tied(agent).is_some() {
+                Tone::Connected
+            } else {
+                summary.tone
+            };
             let is_selected = agent == composer.agent;
             div()
                 .id(agent.name())
@@ -601,31 +736,54 @@ impl OnlyDiffs {
                 .py_1()
                 .rounded_md()
                 .border_1()
-                .border_color(if is_selected { palette.muted } else { palette.border })
+                .border_color(if is_selected {
+                    palette.muted
+                } else {
+                    palette.border
+                })
                 .when(is_selected, |el| el.bg(palette.selected))
                 .when(!is_selected, |el| el.hover(|el| el.bg(palette.hover)))
                 .cursor_pointer()
-                .child(div().size(px(7.)).rounded_full().bg(tone_color(tone, palette)))
+                .child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(tone_color(tone, palette)),
+                )
                 .child(agent.name())
-                .on_click(cx.listener(move |this, _, window, cx| this.choose_agent(agent, window, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.choose_agent(agent, window, cx)),
+                )
         });
 
         let status_line = match &composer.error {
             Some(error) => div().text_color(palette.danger).child(error.clone()),
-            None if composer.sending => {
-                div().text_color(palette.muted).child(format!("Sending to {}…", composer.agent.name()))
-            }
-            None if self.tied(composer.agent).is_some() => div().text_color(palette.muted).child(format!(
-                "Enter sends to {} in {}, with the file's full path · Esc closes",
-                composer.agent.name(),
-                self.tied(composer.agent).map(Tie::folder).unwrap_or_default()
-            )),
-            None if selected_summary.tone != Tone::Connected && !selected_summary.detail.is_empty() => {
-                div().text_color(palette.warning).child(selected_summary.detail.clone())
-            }
-            None => div()
+            None if composer.sending => div()
                 .text_color(palette.muted)
-                .child(format!("Enter sends to {} · Esc closes", composer.agent.name())),
+                .child(format!("Sending to {}…", composer.agent.name())),
+            None if self.tied(composer.agent).is_some() => {
+                div().text_color(palette.muted).child(format!(
+                    "Enter sends to {} pid {} in {}, with the file's full path · Esc closes",
+                    composer.agent.name(),
+                    self.tied(composer.agent)
+                        .map(|tie| tie.pid)
+                        .unwrap_or_default(),
+                    self.tied(composer.agent)
+                        .map(Tie::folder)
+                        .unwrap_or_default()
+                ))
+            }
+            None if selected_summary.tone != Tone::Connected
+                && !selected_summary.detail.is_empty() =>
+            {
+                div()
+                    .text_color(palette.warning)
+                    .child(selected_summary.detail.clone())
+            }
+            None => div().text_color(palette.muted).child(format!(
+                "Enter sends to {} · Esc closes",
+                composer.agent.name()
+            )),
         };
 
         let preview = if composer.reference.is_whole_file() {
@@ -712,7 +870,11 @@ impl OnlyDiffs {
                                 .text_color(palette.on_accent)
                                 .when(composer.sending, |el| el.opacity(0.5))
                                 .when(!composer.sending, |el| el.cursor_pointer())
-                                .child(if composer.sending { "Sending…" } else { "Send" })
+                                .child(if composer.sending {
+                                    "Sending…"
+                                } else {
+                                    "Send"
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.send_message(&SendMessage, window, cx)
                                 })),
@@ -735,7 +897,12 @@ impl OnlyDiffs {
         cx.notify();
     }
 
-    fn close_context_menu(&mut self, _: &CloseContextMenu, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_context_menu(
+        &mut self,
+        _: &CloseContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.context_menu.take().is_some() {
             window.focus(&self.focus);
             cx.notify();
@@ -755,18 +922,22 @@ impl OnlyDiffs {
         let repo = self.repo.clone();
         cx.spawn(async move |this, cx| {
             let path = file.path.clone();
-            let result = runtime::run(async move {
-                repo.stage_file(&file.path, file.old_path.as_deref()).await
-            })
-            .await;
+            let result =
+                runtime::run(
+                    async move { repo.stage_file(&file.path, file.old_path.as_deref()).await },
+                )
+                .await;
             this.update(cx, |this, cx| {
                 this.staging.remove(&file_id);
                 match result {
                     Ok(Ok(())) => this.show_sent_note(format!("Staged {path}").into(), cx),
-                    Ok(Err(error)) => {
-                        this.show_error_note(format!("Could not stage {path}: {}", error.message()).into(), cx)
+                    Ok(Err(error)) => this.show_error_note(
+                        format!("Could not stage {path}: {}", error.message()).into(),
+                        cx,
+                    ),
+                    Err(error) => {
+                        this.show_error_note(format!("Could not stage {path}: {error}").into(), cx)
                     }
-                    Err(error) => this.show_error_note(format!("Could not stage {path}: {error}").into(), cx),
                 }
                 // The watcher would notice too; reading now is quicker and
                 // costs nothing extra, since reads coalesce.
@@ -805,7 +976,8 @@ impl OnlyDiffs {
         let menu = self.context_menu.as_ref()?;
         let palette = self.palette;
         let file_id = menu.file_id.clone();
-        let can_stage = self.file(&file_id).is_some_and(|f| !f.staged) && !self.staging.contains(&file_id);
+        let can_stage =
+            self.file(&file_id).is_some_and(|f| !f.staged) && !self.staging.contains(&file_id);
         let is_active = self.tabs.active() == Some(file_id.as_str());
         let panel = div()
             .id("context-menu")
@@ -855,7 +1027,9 @@ impl OnlyDiffs {
                         .text_color(palette.text)
                         .hover(|item| item.bg(palette.selected))
                         .child(div().flex_1().child("Stage File"))
-                        .when(is_active, |item| item.child(div().text_color(palette.muted).child("⌘↵")))
+                        .when(is_active, |item| {
+                            item.child(div().text_color(palette.muted).child("⌘↵"))
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(&CloseContextMenu, window, cx);
                             this.stage(file_id.clone(), cx);
@@ -884,19 +1058,26 @@ impl OnlyDiffs {
         cx.notify();
     }
 
-    fn close_agent_menu(&mut self, _: &CloseAgentMenu, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_agent_menu(
+        &mut self,
+        _: &CloseAgentMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.agent_menu = false;
         window.focus(&self.focus);
         cx.notify();
     }
 
     /// Switches the menu to the sessions in other folders, and looks for them.
-    fn open_session_picker(&mut self, cx: &mut Context<Self>) {
+    fn open_session_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_menu = true;
         self.agent_menu_page = MenuPage::Pick(Load::Loading);
+        window.focus(&self.agent_menu_focus);
         cx.notify();
-        let root = self.repo.root().to_path_buf();
+        let folders = self.project_folders.clone();
         cx.spawn(async move |this, cx| {
-            let found = runtime::run(async move { agents::other_sessions(&root).await }).await;
+            let found = runtime::run(async move { agents::session_choices(&folders).await }).await;
             this.update(cx, |this, cx| {
                 if let MenuPage::Pick(load) = &mut this.agent_menu_page {
                     *load = match found {
@@ -912,7 +1093,11 @@ impl OnlyDiffs {
     }
 
     fn tie_to(&mut self, tie: Tie, window: &mut Window, cx: &mut Context<Self>) {
-        let note = format!("Messages now go to {} in {}.", tie.agent.name(), tie.folder());
+        let note = format!(
+            "Messages now go to {} in {}.",
+            tie.agent.name(),
+            tie.folder()
+        );
         if let Some(composer) = &mut self.composer {
             composer.agent = tie.agent;
             composer.error = None;
@@ -920,6 +1105,13 @@ impl OnlyDiffs {
         self.tie = Some(tie);
         self.preferred_agent = self.pick_agent();
         self.close_agent_menu(&CloseAgentMenu, window, cx);
+        if let Some(composer) = &self.composer {
+            let hint = placeholder(composer.agent, &composer.reference);
+            composer
+                .input
+                .update(cx, |input, cx| input.set_placeholder(hint, cx));
+            window.focus(&composer.input.focus_handle(cx));
+        }
         self.show_sent_note(note.into(), cx);
     }
 
@@ -941,9 +1133,22 @@ impl OnlyDiffs {
                 .text_color(palette.text)
                 .hover(|item| item.bg(palette.selected))
         };
-        let separator = || div().h_px().mx_2().my_1().bg(palette.border).into_any_element();
+        let separator = || {
+            div()
+                .h_px()
+                .mx_2()
+                .my_1()
+                .bg(palette.border)
+                .into_any_element()
+        };
         let note = |text: &str, color: Hsla| {
-            div().mx_1().px_2().py_1().text_color(color).child(text.to_owned()).into_any_element()
+            div()
+                .mx_1()
+                .px_2()
+                .py_1()
+                .text_color(color)
+                .child(text.to_owned())
+                .into_any_element()
         };
 
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
@@ -952,7 +1157,11 @@ impl OnlyDiffs {
                 if let Some(tie) = &self.tie {
                     rows.push(
                         item(("agent-menu-untie", 0))
-                            .child(div().flex_1().child(format!("Disconnect From {}", tie.folder())))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(format!("Disconnect From {}", tie.folder())),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.tie = None;
                                 this.close_agent_menu(&CloseAgentMenu, window, cx);
@@ -962,8 +1171,10 @@ impl OnlyDiffs {
                 }
                 rows.push(
                     item(("agent-menu-pick", 0))
-                        .child(div().flex_1().child("Pick Session From Another Folder…"))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_session_picker(cx)))
+                        .child(div().flex_1().child("Choose Session…"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_session_picker(window, cx)),
+                        )
                         .into_any_element(),
                 );
                 rows.push(separator());
@@ -1000,7 +1211,7 @@ impl OnlyDiffs {
                     item(("agent-menu-back", 0))
                         .text_color(palette.muted)
                         .child("‹")
-                        .child(div().flex_1().child("Sessions in Other Folders"))
+                        .child(div().flex_1().child("Sessions"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.agent_menu_page = MenuPage::Main;
                             cx.notify();
@@ -1012,16 +1223,18 @@ impl OnlyDiffs {
                     Load::Loading => rows.push(note("Looking…", palette.muted)),
                     Load::Failed(error) => rows.push(note(error, palette.danger)),
                     Load::Ready(ties) if ties.is_empty() => rows.push(note(
-                        "No session in another folder can take messages. Start Claude Code with the onlydiffs channel, or Codex, in that folder.",
+                        "No session is running in a project folder. Start Claude Code with the onlydiffs channel, or Codex.",
                         palette.muted,
                     )),
                     Load::Ready(ties) => {
-                        for (ix, tie) in ties.iter().enumerate() {
+                        for (ix, choice) in ties.iter().enumerate() {
+                            let tie = &choice.tie;
                             let chosen = tie.clone();
                             let is_current = self.tie.as_ref() == Some(tie);
                             rows.push(
                                 item(("agent-menu-session", ix))
                                     .when(is_current, |row| row.bg(palette.selected))
+                                    .when(choice.unavailable.is_some(), |row| row.opacity(0.55))
                                     .child(agent_logo(tie.agent, palette))
                                     .child(
                                         div()
@@ -1032,15 +1245,16 @@ impl OnlyDiffs {
                                             .child(div().truncate().child(tie.folder()))
                                             .child(
                                                 div().truncate().text_color(palette.muted).child(
-                                                    tie.title.clone().unwrap_or_else(|| {
-                                                        format!("{} · pid {}", tie.agent.name(), tie.pid)
-                                                    }),
+                                                    format!("{} · pid {}", tie.title.as_deref().unwrap_or(tie.agent.name()), tie.pid),
                                                 ),
-                                            ),
+                                            )
+                                            .when_some(choice.unavailable, |column, reason| {
+                                                column.child(div().text_color(palette.warning).child(reason))
+                                            }),
                                     )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    .when(choice.unavailable.is_none(), |row| row.on_click(cx.listener(move |this, _, window, cx| {
                                         this.tie_to(chosen.clone(), window, cx)
-                                    }))
+                                    })))
                                     .into_any_element(),
                             );
                         }
@@ -1082,7 +1296,11 @@ impl OnlyDiffs {
     }
 
     /// Makes a footer status open the agent menu when clicked.
-    fn menu_trigger(&self, status: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn menu_trigger(
+        &self,
+        status: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = self.palette;
         div()
             .relative()
@@ -1097,10 +1315,18 @@ impl OnlyDiffs {
                     .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                         this.over_agent_status = *hovered;
                     }))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_agent_menu(window, cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_agent_menu(window, cx)),
+                    ),
             )
             .when(self.agent_menu, |item| {
-                item.child(div().absolute().top_0().left_0().child(self.render_agent_menu(cx)))
+                item.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .child(self.render_agent_menu(cx)),
+                )
             })
     }
 
@@ -1111,7 +1337,13 @@ impl OnlyDiffs {
             (Agent::Codex, self.summary(Agent::Codex)),
         ]);
         // The tooltip would sit on top of the open menu.
-        let tip = |detail: String| if self.agent_menu { String::new() } else { detail };
+        let tip = |detail: String| {
+            if self.agent_menu {
+                String::new()
+            } else {
+                detail
+            }
+        };
         let footer = div()
             .h(px(FOOTER_HEIGHT))
             .flex_none()
@@ -1127,12 +1359,20 @@ impl OnlyDiffs {
             (Some(tie), overall) => {
                 let detail = format!(
                     "Messages go to {} in {}, with each file's full path. Click to change.",
-                    tie.title.as_deref().map(|t| format!("“{t}”")).unwrap_or_else(|| tie.agent.name().to_owned()),
+                    tie.title
+                        .as_deref()
+                        .map(|t| format!("“{t}”"))
+                        .unwrap_or_else(|| tie.agent.name().to_owned()),
                     tie.cwd.display()
                 );
                 let tied = connected_item(
                     tie.agent,
-                    format!("{} Connected · {}", tie.agent.name(), tie.folder()),
+                    format!(
+                        "{} Connected · {} · pid {}",
+                        tie.agent.name(),
+                        tie.folder(),
+                        tie.pid
+                    ),
                     tip(detail),
                     palette,
                 );
@@ -1144,27 +1384,68 @@ impl OnlyDiffs {
                     here.into_iter()
                         .filter(|(agent, _)| *agent != tie.agent)
                         .map(|(agent, detail)| {
-                            connected_item(agent, format!("{} Connected", agent.name()), detail, palette)
+                            connected_item(
+                                agent,
+                                format!("{} Connected", agent.name()),
+                                detail,
+                                palette,
+                            )
                         }),
                 )
             }
             (None, summary::Overall::Checking) => footer,
-            (None, summary::Overall::Connected(agents)) => footer.children(agents.into_iter().map(
-                |(agent, detail)| connected_item(agent, format!("{} Connected", agent.name()), detail, palette),
-            )),
+            (None, summary::Overall::Connected(agents)) => {
+                let mut agents = agents.into_iter();
+                let footer = match agents.next() {
+                    Some((agent, detail)) => footer.child(self.menu_trigger(
+                        connected_item(
+                            agent,
+                            format!("{} Connected", agent.name()),
+                            tip(detail),
+                            palette,
+                        ),
+                        cx,
+                    )),
+                    None => footer,
+                };
+                footer.children(agents.map(|(agent, detail)| {
+                    connected_item(
+                        agent,
+                        format!("{} Connected", agent.name()),
+                        detail,
+                        palette,
+                    )
+                }))
+            }
             (None, summary::Overall::Unreachable(detail)) => footer.child(self.menu_trigger(
-                status_item("agents-unreachable", "Unreachable Agent", palette.warning, tip(detail), palette),
+                status_item(
+                    "agents-unreachable",
+                    "Unreachable Agent",
+                    palette.warning,
+                    tip(detail),
+                    palette,
+                ),
                 cx,
             )),
             (None, summary::Overall::NoneConnected(detail)) => footer.child(self.menu_trigger(
-                status_item("agents-none", "No Connected Agents", palette.muted, tip(detail), palette),
+                status_item(
+                    "agents-none",
+                    "No Connected Agents",
+                    palette.muted,
+                    tip(detail),
+                    palette,
+                ),
                 cx,
             )),
         };
         footer
             .child(div().flex_1())
             .when_some(self.sent_note.clone(), |footer, note| {
-                let color = if self.note_is_error { palette.danger } else { palette.added_text };
+                let color = if self.note_is_error {
+                    palette.danger
+                } else {
+                    palette.added_text
+                };
                 footer.child(div().text_color(color).child(note))
             })
             .children(update_item(cx, palette))
@@ -1180,16 +1461,22 @@ impl OnlyDiffs {
         let first = matches!(self.diff, Load::Loading);
         let repo = self.repo.clone();
         cx.spawn(async move |this, cx| {
-            let result = runtime::run(async move { tokio::join!(repo.diff(), repo.list_files()) }).await;
+            let result =
+                runtime::run(async move { tokio::join!(repo.diff(), repo.list_files()) }).await;
             let (loaded, listed) = match result {
                 Ok((Ok(diff), listed)) => (Load::Ready(diff), listed.unwrap_or_default()),
-                Ok((Err(error), _)) => (Load::Failed(error.message().to_owned().into()), Vec::new()),
+                Ok((Err(error), _)) => {
+                    (Load::Failed(error.message().to_owned().into()), Vec::new())
+                }
                 Err(error) => (Load::Failed(error.to_string().into()), Vec::new()),
             };
             this.update(cx, |this, cx| {
                 this.reloading = false;
-                let before: HashMap<String, String> =
-                    this.files().iter().map(|f| (f.id.clone(), f.path.clone())).collect();
+                let before: HashMap<String, String> = this
+                    .files()
+                    .iter()
+                    .map(|f| (f.id.clone(), f.path.clone()))
+                    .collect();
                 this.diff = loaded;
                 this.set_tree(listed, first);
                 let ids: Vec<String> = this.files().iter().map(|f| f.id.clone()).collect();
@@ -1208,10 +1495,15 @@ impl OnlyDiffs {
                     if ids.contains(&key) {
                         continue;
                     }
-                    let Some(path) = before.get(&key).cloned() else { continue };
+                    let Some(path) = before.get(&key).cloned() else {
+                        continue;
+                    };
                     let moved = match this.change_for_path(&path) {
                         Some(change) => Some(change.id.clone()),
-                        None => this.all_paths.contains(&path).then(|| format!("{PLAIN}{path}")),
+                        None => this
+                            .all_paths
+                            .contains(&path)
+                            .then(|| format!("{PLAIN}{path}")),
                     };
                     if let Some(new) = moved {
                         this.tabs.replace(&key, &new);
@@ -1268,7 +1560,12 @@ impl OnlyDiffs {
                 let read = file.clone();
                 let verdict = runtime::run(async move {
                     let contents = repo
-                        .file_contents(&read.path, read.old_path.as_deref(), read.status, read.staged)
+                        .file_contents(
+                            &read.path,
+                            read.old_path.as_deref(),
+                            read.status,
+                            read.staged,
+                        )
                         .await
                         .ok()?;
                     crate::triage::judge(
@@ -1336,7 +1633,8 @@ impl OnlyDiffs {
         }
         self.explorer_selection = Some(path.to_owned());
         if let Some(ix) = self.rows.iter().position(|row| row.path == path) {
-            self.explorer_scroll.scroll_to_item(ix, gpui::ScrollStrategy::Center);
+            self.explorer_scroll
+                .scroll_to_item(ix, gpui::ScrollStrategy::Center);
         }
     }
 
@@ -1351,30 +1649,40 @@ impl OnlyDiffs {
 
     fn selected_row(&self) -> Option<(usize, crate::explorer::Row)> {
         let selected = self.explorer_selection.as_ref()?;
-        self.rows.iter().position(|row| &row.path == selected).map(|ix| (ix, self.rows[ix].clone()))
+        self.rows
+            .iter()
+            .position(|row| &row.path == selected)
+            .map(|ix| (ix, self.rows[ix].clone()))
     }
 
     fn select_row(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.get(ix) {
             self.explorer_selection = Some(row.path.clone());
-            self.explorer_scroll.scroll_to_item(ix, gpui::ScrollStrategy::Top);
+            self.explorer_scroll
+                .scroll_to_item(ix, gpui::ScrollStrategy::Top);
             cx.notify();
         }
     }
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
-        let next = self.selected_row().map_or(0, |(ix, _)| (ix + 1).min(self.rows.len().saturating_sub(1)));
+        let next = self
+            .selected_row()
+            .map_or(0, |(ix, _)| (ix + 1).min(self.rows.len().saturating_sub(1)));
         self.select_row(next, cx);
     }
 
     fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
-        let previous = self.selected_row().map_or(0, |(ix, _)| ix.saturating_sub(1));
+        let previous = self
+            .selected_row()
+            .map_or(0, |(ix, _)| ix.saturating_sub(1));
         self.select_row(previous, cx);
     }
 
     /// Zed's left arrow: close an open folder, else go to the one above.
     fn collapse_selected(&mut self, _: &CollapseSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((ix, row)) = self.selected_row() else { return };
+        let Some((ix, row)) = self.selected_row() else {
+            return;
+        };
         if row.kind == (crate::explorer::RowKind::Dir { expanded: true }) {
             self.toggle_dir(&row.path, cx);
             return;
@@ -1387,7 +1695,9 @@ impl OnlyDiffs {
 
     /// Zed's right arrow: open a closed folder, else step into it.
     fn expand_selected(&mut self, _: &ExpandSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((ix, row)) = self.selected_row() else { return };
+        let Some((ix, row)) = self.selected_row() else {
+            return;
+        };
         match row.kind {
             crate::explorer::RowKind::Dir { expanded: false } => self.toggle_dir(&row.path, cx),
             crate::explorer::RowKind::Dir { expanded: true } => self.select_row(ix + 1, cx),
@@ -1410,7 +1720,9 @@ impl OnlyDiffs {
     /// Space or return: open the highlighted file in a tab that stays, or
     /// open or close the highlighted folder.
     fn open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, row)) = self.selected_row() else { return };
+        let Some((_, row)) = self.selected_row() else {
+            return;
+        };
         match row.kind {
             crate::explorer::RowKind::File => {
                 let key = self.key_for_path(&row.path);
@@ -1429,7 +1741,11 @@ impl OnlyDiffs {
     fn change_for_path(&self, path: &str) -> Option<&FileChange> {
         let mut found = self.files().iter().filter(|f| f.path == path);
         let first = found.next()?;
-        if first.staged { found.next().or(Some(first)) } else { Some(first) }
+        if first.staged {
+            found.next().or(Some(first))
+        } else {
+            Some(first)
+        }
     }
 
     /// The tab key for a file: its change, or the file shown whole.
@@ -1479,7 +1795,11 @@ impl OnlyDiffs {
         // A message is about a line in the file on screen; moving to another
         // file lets it go rather than carrying a stale reference along.
         let path = self.active_path();
-        if self.composer.as_ref().is_some_and(|c| Some(&c.reference.path) != path.as_ref()) {
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|c| Some(&c.reference.path) != path.as_ref())
+        {
             self.composer = None;
         }
         if let Some(ix) = self.tabs.active_index() {
@@ -1529,7 +1849,12 @@ impl OnlyDiffs {
         cx.spawn(async move |this, cx| {
             let result = runtime::run(async move {
                 let contents = repo
-                    .file_contents(&file.path, file.old_path.as_deref(), file.status, file.staged)
+                    .file_contents(
+                        &file.path,
+                        file.old_path.as_deref(),
+                        file.status,
+                        file.staged,
+                    )
                     .await
                     .map_err(|error| error.message().to_owned())?;
                 let old = contents.old_contents.unwrap_or_default();
@@ -1538,7 +1863,10 @@ impl OnlyDiffs {
                 // Whole files, so a line inside a block comment still reads
                 // as a comment. A rename is highlighted by each side's name.
                 let syntax = Syntax {
-                    old: crate::syntax::highlight(file.old_path.as_deref().unwrap_or(&file.path), &old),
+                    old: crate::syntax::highlight(
+                        file.old_path.as_deref().unwrap_or(&file.path),
+                        &old,
+                    ),
                     new: crate::syntax::highlight(&file.path, &new),
                 };
                 Ok::<_, String>((diff, syntax))
@@ -1585,7 +1913,10 @@ impl OnlyDiffs {
                     return Err("Binary file.".to_owned());
                 }
                 let text = String::from_utf8_lossy(&bytes);
-                let syntax = Syntax { old: None, new: crate::syntax::highlight(&path, &text) };
+                let syntax = Syntax {
+                    old: None,
+                    new: crate::syntax::highlight(&path, &text),
+                };
                 Ok((engine::plain(&text), syntax))
             })
             .await;
@@ -1640,7 +1971,10 @@ impl OnlyDiffs {
             .tabs
             .keys()
             .iter()
-            .map(|key| self.target_path(key).map(|path| (key.clone(), path, self.file(key))))
+            .map(|key| {
+                self.target_path(key)
+                    .map(|path| (key.clone(), path, self.file(key)))
+            })
             .collect();
         let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
 
@@ -1651,14 +1985,25 @@ impl OnlyDiffs {
             let is_preview = self.tabs.is_preview(&key);
             let label = name(path);
             // Zed's rule: when two tabs share a name, say where each one is.
-            let clashes = infos.iter().flatten().filter(|(_, other, _)| name(other) == label).count() > 1;
+            let clashes = infos
+                .iter()
+                .flatten()
+                .filter(|(_, other, _)| name(other) == label)
+                .count()
+                > 1;
             let staged = change.is_some_and(|c| c.staged);
             let detail = clashes
                 .then(|| match path.rsplit_once('/') {
                     Some((dir, _)) => dir.to_owned(),
                     None => "/".to_owned(),
                 })
-                .map(|dir| if staged { format!("{dir} · staged") } else { dir });
+                .map(|dir| {
+                    if staged {
+                        format!("{dir} · staged")
+                    } else {
+                        dir
+                    }
+                });
 
             let close_key = key.clone();
             Some(
@@ -1749,7 +2094,9 @@ impl OnlyDiffs {
                             .rounded_sm()
                             .text_color(palette.muted)
                             .when(!is_active, |close| {
-                                close.invisible().group_hover("tab", |close| close.visible())
+                                close
+                                    .invisible()
+                                    .group_hover("tab", |close| close.visible())
                             })
                             .hover(|close| close.bg(palette.hover).text_color(palette.text))
                             .child("✕")
@@ -1799,14 +2146,16 @@ impl OnlyDiffs {
                     .flex_col()
                     .gap_0p5()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                    .child(
-                        div()
-                            .text_color(palette.muted)
-                            .child(format!("{} · {} changed", diff.branch, diff.files.len())),
-                    )
+                    .child(div().text_color(palette.muted).child(format!(
+                        "{} · {} changed",
+                        diff.branch,
+                        diff.files.len()
+                    )))
             }
             Load::Loading => div().text_color(palette.muted).child("Reading repository…"),
-            Load::Failed(_) => div().text_color(palette.danger).child("Could not read repository"),
+            Load::Failed(_) => div()
+                .text_color(palette.danger)
+                .child("Could not read repository"),
         };
 
         let count = self.rows.len();
@@ -1831,13 +2180,16 @@ impl OnlyDiffs {
                     .enumerate()
                     .map(|(offset, row)| {
                         let change = match row.kind {
-                            crate::explorer::RowKind::File => this.change_for_path(&row.path).cloned(),
+                            crate::explorer::RowKind::File => {
+                                this.change_for_path(&row.path).cloned()
+                            }
                             _ => None,
                         };
                         let staged_too = change.is_some()
                             && this.files().iter().filter(|f| f.path == row.path).count() > 1;
                         let is_open = active_path.as_deref() == Some(row.path.as_str());
-                        let is_selected = focused && selection.as_deref() == Some(row.path.as_str());
+                        let is_selected =
+                            focused && selection.as_deref() == Some(row.path.as_str());
                         let key = this.key_for_path(&row.path);
                         let in_menu = context_target.as_deref() == Some(key.as_str());
                         this.render_tree_row(
@@ -1927,7 +2279,11 @@ impl OnlyDiffs {
             .pl(px(indent))
             .pr_2()
             .border_1()
-            .border_color(if is_selected { palette.accent } else { gpui::transparent_black() })
+            .border_color(if is_selected {
+                palette.accent
+            } else {
+                gpui::transparent_black()
+            })
             .cursor_pointer()
             .when(is_open, |r| r.bg(palette.selected))
             .when(!is_open && in_menu, |r| r.bg(palette.hover))
@@ -1964,7 +2320,11 @@ impl OnlyDiffs {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(if holds_changes { palette.modified } else { palette.text })
+                            .text_color(if holds_changes {
+                                palette.modified
+                            } else {
+                                palette.text
+                            })
                             .child(row.label.clone()),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1982,8 +2342,12 @@ impl OnlyDiffs {
                     Some(c) => status_color(c.status, palette),
                     None => palette.text,
                 };
-                let triage = change.as_ref().and_then(|c| self.triage.get(&c.id).cloned());
-                let pending = change.as_ref().is_some_and(|c| self.staging.contains(&c.id));
+                let triage = change
+                    .as_ref()
+                    .and_then(|c| self.triage.get(&c.id).cloned());
+                let pending = change
+                    .as_ref()
+                    .is_some_and(|c| self.staging.contains(&c.id));
                 element
                     .child(div().w(px(12.)).flex_none())
                     .child(file_icon(&row.path, palette))
@@ -1993,17 +2357,24 @@ impl OnlyDiffs {
                             .min_w_0()
                             .truncate()
                             .text_color(name_color)
-                            .when(change.as_ref().is_some_and(|c| c.status == ChangeStatus::Deleted), |name| {
-                                name.line_through()
-                            })
+                            .when(
+                                change
+                                    .as_ref()
+                                    .is_some_and(|c| c.status == ChangeStatus::Deleted),
+                                |name| name.line_through(),
+                            )
                             .child(row.label.clone()),
                     )
-                    .when_some(change.as_ref().and_then(|c| triage.map(|t| (c.id.clone(), t))), |r, (id, t)| {
-                        r.child(triage_marker(&id, &t, palette))
-                    })
-                    .when(staged_too || change.as_ref().is_some_and(|c| c.staged), |r| {
-                        r.child(div().flex_none().text_color(palette.muted).child("staged"))
-                    })
+                    .when_some(
+                        change
+                            .as_ref()
+                            .and_then(|c| triage.map(|t| (c.id.clone(), t))),
+                        |r, (id, t)| r.child(triage_marker(&id, &t, palette)),
+                    )
+                    .when(
+                        staged_too || change.as_ref().is_some_and(|c| c.staged),
+                        |r| r.child(div().flex_none().text_color(palette.muted).child("staged")),
+                    )
                     .when_some(change.clone(), |r, c| {
                         r.child(
                             div()
@@ -2012,10 +2383,18 @@ impl OnlyDiffs {
                                 .gap_1()
                                 .font_family(palette.mono_font)
                                 .when(c.additions > 0, |el| {
-                                    el.child(div().text_color(palette.added_text).child(format!("+{}", c.additions)))
+                                    el.child(
+                                        div()
+                                            .text_color(palette.added_text)
+                                            .child(format!("+{}", c.additions)),
+                                    )
                                 })
                                 .when(c.deletions > 0, |el| {
-                                    el.child(div().text_color(palette.removed_text).child(format!("−{}", c.deletions)))
+                                    el.child(
+                                        div()
+                                            .text_color(palette.removed_text)
+                                            .child(format!("−{}", c.deletions)),
+                                    )
                                 }),
                         )
                     })
@@ -2037,7 +2416,9 @@ impl OnlyDiffs {
                                         .invisible()
                                         .group_hover("file-row", |button| button.visible())
                                         .cursor_pointer()
-                                        .hover(|button| button.bg(palette.selected).text_color(palette.text))
+                                        .hover(|button| {
+                                            button.bg(palette.selected).text_color(palette.text)
+                                        })
                                         .with_tip("Stage File".into(), palette)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -2057,16 +2438,18 @@ impl OnlyDiffs {
                                 .child(status_letter(c.status)),
                         )
                     })
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        // A control-click is the Mac's other right click.
-                        if event.modifiers().control {
-                            return;
-                        }
-                        window.focus(&this.explorer_focus);
-                        this.explorer_selection = Some(path.clone());
-                        // Zed's project panel: one click previews, two keep.
-                        this.open_file(open_key.clone(), event.click_count() < 2, cx);
-                    }))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            // A control-click is the Mac's other right click.
+                            if event.modifiers().control {
+                                return;
+                            }
+                            window.focus(&this.explorer_focus);
+                            this.explorer_selection = Some(path.clone());
+                            // Zed's project panel: one click previews, two keep.
+                            this.open_file(open_key.clone(), event.click_count() < 2, cx);
+                        }),
+                    )
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -2113,7 +2496,14 @@ impl OnlyDiffs {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .bg(gpui::pattern_slash(Hsla { a: 0.5, ..palette.menu_border }, 1., 6.))
+                    .bg(gpui::pattern_slash(
+                        Hsla {
+                            a: 0.5,
+                            ..palette.menu_border
+                        },
+                        1.,
+                        6.,
+                    ))
                     .into_any_element();
             };
             let background = match line.kind {
@@ -2121,7 +2511,11 @@ impl OnlyDiffs {
                 RowKind::Added => Some(palette.added_bg),
                 RowKind::Removed => Some(palette.removed_bg),
             };
-            let number = if side == "left" { line.old_number } else { line.new_number };
+            let number = if side == "left" {
+                line.old_number
+            } else {
+                line.new_number
+            };
             let reference = line_reference(path, line);
             let is_referenced = referenced == Some(&reference);
             div()
@@ -2147,7 +2541,11 @@ impl OnlyDiffs {
                         .child(number.map(|n| n.to_string()).unwrap_or_default()),
                 )
                 .child(change_bar(line.kind, palette))
-                .child(div().flex_1().min_w_0().child(highlighted(line, syntax.spans(line), palette)))
+                .child(div().flex_1().min_w_0().child(highlighted(
+                    line,
+                    syntax.spans(line),
+                    palette,
+                )))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(key) = this.tabs.active().map(str::to_owned) {
                         this.tabs.keep(&key);
@@ -2174,7 +2572,8 @@ impl OnlyDiffs {
         if let Load::Failed(message) = &self.diff {
             return pane.child(message_block(message.clone(), palette.danger));
         }
-        let (Some(key), Some(path)) = (self.tabs.active().map(str::to_owned), self.active_path()) else {
+        let (Some(key), Some(path)) = (self.tabs.active().map(str::to_owned), self.active_path())
+        else {
             return pane.child(self.render_tab_bar(cx)).child(message_block(
                 "Select a file in the tree.".into(),
                 palette.muted,
@@ -2214,34 +2613,56 @@ impl OnlyDiffs {
                 message_block(message.clone(), palette.danger).into_any_element()
             }
             Some(Load::Ready(diff)) if diff.rows.is_empty() => {
-                let note = if change.is_none() { "Empty file." } else { "No line changes (mode or whitespace only)." };
-                message_block(note.into(), palette.muted)
-                    .into_any_element()
+                let note = if change.is_none() {
+                    "Empty file."
+                } else {
+                    "No line changes (mode or whitespace only)."
+                };
+                message_block(note.into(), palette.muted).into_any_element()
             }
             Some(Load::Ready(diff)) => {
-                let side_by_side =
-                    cx.global::<crate::settings::Settings>().diff_layout == crate::settings::DiffLayout::SideBySide;
-                let count = if side_by_side { diff.split.len() } else { diff.rows.len() };
+                let side_by_side = cx.global::<crate::settings::Settings>().diff_layout
+                    == crate::settings::DiffLayout::SideBySide;
+                let count = if side_by_side {
+                    diff.split.len()
+                } else {
+                    diff.rows.len()
+                };
                 uniform_list(
                     "diff-rows",
                     count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                         let palette = this.palette;
-                        let (Some(key), Some(path)) = (this.tabs.active(), this.active_path()) else {
+                        let (Some(key), Some(path)) = (this.tabs.active(), this.active_path())
+                        else {
                             return Vec::new();
                         };
-                        let Some(Opened { diff: Load::Ready(diff), syntax, .. }) = this.opened.get(key) else {
+                        let Some(Opened {
+                            diff: Load::Ready(diff),
+                            syntax,
+                            ..
+                        }) = this.opened.get(key)
+                        else {
                             return Vec::new();
                         };
                         let referenced = this.composer.as_ref().map(|c| c.reference.clone());
                         let start = range.start;
                         if side_by_side {
                             let (diff, syntax) = (diff.clone(), syntax.clone());
-                            return diff.split[range.start.min(diff.split.len())..range.end.min(diff.split.len())]
+                            return diff.split[range.start.min(diff.split.len())
+                                ..range.end.min(diff.split.len())]
                                 .iter()
                                 .enumerate()
                                 .map(|(offset, row)| {
-                                    this.render_split_row(start + offset, row, &syntax, &path, referenced.as_ref(), palette, cx)
+                                    this.render_split_row(
+                                        start + offset,
+                                        row,
+                                        &syntax,
+                                        &path,
+                                        referenced.as_ref(),
+                                        palette,
+                                        cx,
+                                    )
                                 })
                                 .collect();
                         }
@@ -2264,7 +2685,12 @@ impl OnlyDiffs {
                                         }
                                         this.open_composer(reference.clone(), window, cx)
                                     }))
-                                    .child(render_row(row, syntax.spans(line), palette, is_referenced))
+                                    .child(render_row(
+                                        row,
+                                        syntax.spans(line),
+                                        palette,
+                                        is_referenced,
+                                    ))
                                     .into_any_element()
                             })
                             .collect()
@@ -2298,7 +2724,9 @@ impl Render for OnlyDiffs {
                     (Agent::Claude, self.summary(Agent::Claude)),
                     (Agent::Codex, self.summary(Agent::Codex)),
                 ]),
-                summary::Overall::NoneConnected(_) | summary::Overall::Unreachable(_)
+                summary::Overall::NoneConnected(_)
+                    | summary::Overall::Unreachable(_)
+                    | summary::Overall::Connected(_)
             );
         if self.context_menu.is_none() && self.context_menu_focus.is_focused(window) {
             window.focus(&self.focus);
@@ -2366,7 +2794,11 @@ fn tone_color(tone: Tone, palette: Palette) -> Hsla {
 
 /// The message box's hint: what the message will be about.
 fn placeholder(agent: Agent, reference: &LineReference) -> String {
-    let about = if reference.is_whole_file() { "this file" } else { "this line" };
+    let about = if reference.is_whole_file() {
+        "this file"
+    } else {
+        "this line"
+    };
     format!("Message {} about {about}…", agent.name())
 }
 
@@ -2376,7 +2808,14 @@ fn line_reference(path: &str, line: &Line) -> LineReference {
     let removed = line.kind == RowKind::Removed;
     LineReference {
         path: path.to_owned(),
-        line: Some(if removed { line.old_number } else { line.new_number }.unwrap_or(0)),
+        line: Some(
+            if removed {
+                line.old_number
+            } else {
+                line.new_number
+            }
+            .unwrap_or(0),
+        ),
         removed,
         text: line.text.clone(),
     }
@@ -2393,7 +2832,12 @@ fn agent_logo(agent: Agent, palette: Palette) -> impl IntoElement {
 }
 
 /// "Claude Connected", with where messages go on hover.
-fn connected_item(agent: Agent, label: String, detail: String, palette: Palette) -> gpui::Stateful<gpui::Div> {
+fn connected_item(
+    agent: Agent,
+    label: String,
+    detail: String,
+    palette: Palette,
+) -> gpui::Stateful<gpui::Div> {
     let id = match agent {
         Agent::Claude => "agent-claude",
         Agent::Codex => "agent-codex",
@@ -2431,13 +2875,18 @@ fn status_item(
 /// works, then "Restart to Update". Nothing while idle.
 fn update_item(cx: &mut Context<OnlyDiffs>, palette: Palette) -> Option<gpui::AnyElement> {
     use crate::update::Status;
-    let quiet = |text: String, color: Hsla| Some(div().text_color(color).child(text).into_any_element());
+    let quiet =
+        |text: String, color: Hsla| Some(div().text_color(color).child(text).into_any_element());
     match crate::update::status(cx) {
         Status::Idle => None,
         Status::Checking => quiet("Checking for Updates…".into(), palette.muted),
-        Status::UpToDate => {
-            quiet(format!("onlydiffs {} is up to date", crate::update::current_version()), palette.muted)
-        }
+        Status::UpToDate => quiet(
+            format!(
+                "onlydiffs {} is up to date",
+                crate::update::current_version()
+            ),
+            palette.muted,
+        ),
         Status::Errored(error) => quiet(error, palette.danger),
         Status::Downloading { version, progress } => quiet(
             match progress {
@@ -2457,7 +2906,10 @@ fn update_item(cx: &mut Context<OnlyDiffs>, palette: Palette) -> Option<gpui::An
                 .text_color(palette.accent)
                 .hover(|item| item.bg(palette.hover))
                 .child("Restart to Update")
-                .with_tip(format!("onlydiffs {version} is installed. Restart to use it."), palette)
+                .with_tip(
+                    format!("onlydiffs {version} is installed. Restart to use it."),
+                    palette,
+                )
                 .on_click(|_, _, cx| crate::update::restart(cx))
                 .into_any_element(),
         ),
@@ -2476,7 +2928,11 @@ impl WithTip for gpui::Stateful<gpui::Div> {
         let detail: SharedString = detail.into();
         self.tooltip(move |_, cx| {
             let detail = detail.clone();
-            cx.new(|_| Tip { text: detail, palette }).into()
+            cx.new(|_| Tip {
+                text: detail,
+                palette,
+            })
+            .into()
         })
     }
 }
@@ -2571,13 +3027,23 @@ fn render_row(
 /// The two overlap, so the text is cut at every boundary of either and
 /// each piece takes both. Tabs are drawn four wide, so every range moves
 /// right three for each tab before it.
-fn highlighted(line: &Line, spans: Option<&[crate::syntax::Span]>, palette: Palette) -> gpui::StyledText {
+fn highlighted(
+    line: &Line,
+    spans: Option<&[crate::syntax::Span]>,
+    palette: Palette,
+) -> gpui::StyledText {
     let text = line.text.as_str();
     let shown = expand_tabs(text);
     let spans = spans.unwrap_or(&[]);
     let mark = match line.kind {
-        RowKind::Added => Some(Hsla { a: 0.32, ..palette.added_text }),
-        RowKind::Removed => Some(Hsla { a: 0.32, ..palette.removed_text }),
+        RowKind::Added => Some(Hsla {
+            a: 0.32,
+            ..palette.added_text
+        }),
+        RowKind::Removed => Some(Hsla {
+            a: 0.32,
+            ..palette.removed_text
+        }),
         RowKind::Context => None,
     };
     if spans.is_empty() && (line.changes.is_empty() || mark.is_none()) {
@@ -2601,7 +3067,11 @@ fn highlighted(line: &Line, spans: Option<&[crate::syntax::Span]>, palette: Pale
                 .iter()
                 .find(|s| s.range.start <= start && end <= s.range.end)
                 .map(|s| crate::syntax::theme::style(s.id, palette.icons));
-            let marked = mark.filter(|_| line.changes.iter().any(|c| c.start <= start && end <= c.end));
+            let marked = mark.filter(|_| {
+                line.changes
+                    .iter()
+                    .any(|c| c.start <= start && end <= c.end)
+            });
             if syntax.is_none() && marked.is_none() {
                 return None;
             }
@@ -2621,11 +3091,12 @@ fn change_bar(kind: RowKind, palette: Palette) -> impl IntoElement {
         RowKind::Removed => Some(palette.removed_text),
         RowKind::Context => None,
     };
-    div()
-        .w(px(16.))
-        .h_full()
-        .flex_none()
-        .child(div().w(px(3.)).h_full().when_some(color, |bar, color| bar.bg(color)))
+    div().w(px(16.)).h_full().flex_none().child(
+        div()
+            .w(px(3.))
+            .h_full()
+            .when_some(color, |bar, color| bar.bg(color)),
+    )
 }
 
 /// GPUI draws a tab as a single narrow glyph; four spaces reads like an editor.
@@ -2668,7 +3139,9 @@ fn triage_marker(id: &str, verdict: &crate::triage::Verdict, palette: Palette) -
 
 /// The file's Catppuccin icon, drawn in its own colours.
 fn file_icon(path: &str, palette: Palette) -> impl IntoElement {
-    gpui::img(crate::file_icons::icon_for(path, palette.icons)).size(px(16.)).flex_none()
+    gpui::img(crate::file_icons::icon_for(path, palette.icons))
+        .size(px(16.))
+        .flex_none()
 }
 
 fn status_color(status: ChangeStatus, palette: Palette) -> Hsla {

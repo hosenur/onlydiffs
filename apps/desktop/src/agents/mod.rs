@@ -49,7 +49,12 @@ pub struct LineReference {
 impl LineReference {
     /// The whole of `path`.
     pub fn file(path: impl Into<String>) -> Self {
-        Self { path: path.into(), line: None, removed: false, text: String::new() }
+        Self {
+            path: path.into(),
+            line: None,
+            removed: false,
+            text: String::new(),
+        }
     }
 
     pub fn is_whole_file(&self) -> bool {
@@ -74,7 +79,11 @@ impl LineReference {
             return path;
         };
         let at = format!("{path}:{line}");
-        if self.removed { format!("{at} (removed)") } else { at }
+        if self.removed {
+            format!("{at} (removed)")
+        } else {
+            at
+        }
     }
 }
 
@@ -87,7 +96,11 @@ impl LineReference {
 pub fn compose_message(reference: &LineReference, said: &str, base: Option<&Path>) -> String {
     let said = said.trim();
     let label = reference.label_in(base);
-    let mut message = if said.is_empty() { label } else { format!("{label} {said}") };
+    let mut message = if said.is_empty() {
+        label
+    } else {
+        format!("{label} {said}")
+    };
     if let (true, Some(line)) = (reference.removed, reference.line) {
         let text = reference.text.trim();
         message.push_str(&format!(
@@ -127,18 +140,48 @@ impl Tie {
     }
 }
 
-/// Sessions outside `root` that would take a message now — the choices for
-/// tying. Claude first, each newest first.
-pub async fn other_sessions(root: &Path) -> Vec<Tie> {
-    let root = paths::normalize(root);
+#[derive(Debug, Clone)]
+pub struct SessionChoice {
+    pub tie: Tie,
+    /// Why this detected session cannot take a message yet.
+    pub unavailable: Option<&'static str>,
+}
+
+/// Every Claude session in a project folder, plus reachable sessions elsewhere.
+/// Sessions in project folders come first; each agent keeps newest-first order.
+pub async fn session_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
     let (claude, codex) = tokio::join!(claude::detect_all(), codex::detect_all());
     let mut ties = Vec::new();
     if let claude::Detection::Sessions(sessions) = claude {
         ties.extend(
             sessions
                 .into_iter()
-                .filter(|s| matches!(s.reach, claude::Reach::Ready { .. }))
-                .map(|s| Tie { agent: Agent::Claude, pid: s.pid, cwd: s.cwd, title: s.name }),
+                .filter(|s| {
+                    matches!(s.reach, claude::Reach::Ready { .. })
+                        || folders.iter().any(|folder| {
+                            paths::is_within(&paths::normalize(&s.cwd), &paths::normalize(folder))
+                        })
+                })
+                .map(|s| SessionChoice {
+                    unavailable: match s.reach {
+                        claude::Reach::Ready { .. } => None,
+                        claude::Reach::MissingFlag => {
+                            Some("Start with the onlydiffs channel to send messages")
+                        }
+                        claude::Reach::MissingServer => {
+                            Some("The onlydiffs channel is not running")
+                        }
+                        claude::Reach::Embedded => {
+                            Some("This embedded session cannot receive messages")
+                        }
+                    },
+                    tie: Tie {
+                        agent: Agent::Claude,
+                        pid: s.pid,
+                        cwd: s.cwd,
+                        title: s.name,
+                    },
+                }),
         );
     }
     if let codex::Detection::Sessions(sessions) = codex {
@@ -146,11 +189,40 @@ pub async fn other_sessions(root: &Path) -> Vec<Tie> {
             sessions
                 .into_iter()
                 .filter(|s| matches!(s.reach, codex::Reach::Ready { .. }))
-                .map(|s| Tie { agent: Agent::Codex, pid: s.pid, cwd: s.cwd, title: s.preview }),
+                .map(|s| SessionChoice {
+                    unavailable: None,
+                    tie: Tie {
+                        agent: Agent::Codex,
+                        pid: s.pid,
+                        cwd: s.cwd,
+                        title: s.preview,
+                    },
+                }),
         );
     }
-    ties.retain(|tie| !paths::is_within(&paths::normalize(&tie.cwd), &root));
+    ties.sort_by_key(|choice| {
+        !folders.iter().any(|folder| {
+            paths::is_within(
+                &paths::normalize(&choice.tie.cwd),
+                &paths::normalize(folder),
+            )
+        })
+    });
     ties
+}
+
+/// CLI diagnostic for sessions outside a repository.
+pub async fn other_sessions(root: &Path) -> Vec<Tie> {
+    let root = paths::normalize(root);
+    session_choices(&[])
+        .await
+        .into_iter()
+        .filter(|choice| {
+            choice.unavailable.is_none()
+                && !paths::is_within(&paths::normalize(&choice.tie.cwd), &root)
+        })
+        .map(|choice| choice.tie)
+        .collect()
 }
 
 /// Whether the tied session still takes messages.
@@ -170,7 +242,13 @@ pub async fn tie_alive(tie: &Tie) -> bool {
 /// Sends `message` to the tied session, checking first that it is still the
 /// same one and still reachable.
 pub async fn deliver_to(tie: &Tie, message: &str) -> Result<String, String> {
-    let gone = || format!("The {} session in {} has ended.", tie.agent.name(), tie.folder());
+    let gone = || {
+        format!(
+            "The {} session in {} has ended.",
+            tie.agent.name(),
+            tie.folder()
+        )
+    };
     match tie.agent {
         Agent::Claude => {
             let claude::Detection::Sessions(sessions) = claude::detect_all().await else {
@@ -245,7 +323,10 @@ mod tests {
 
     #[test]
     fn a_bare_reference_is_still_a_message() {
-        assert_eq!(compose_message(&reference(false), "", None), "src/math.rs:6");
+        assert_eq!(
+            compose_message(&reference(false), "", None),
+            "src/math.rs:6"
+        );
     }
 
     #[test]
@@ -263,7 +344,11 @@ mod tests {
             "src/math.rs review this"
         );
         assert_eq!(
-            compose_message(&LineReference::file("src/math.rs"), "", Some(Path::new("/r"))),
+            compose_message(
+                &LineReference::file("src/math.rs"),
+                "",
+                Some(Path::new("/r"))
+            ),
             "/r/src/math.rs"
         );
     }
@@ -340,7 +425,10 @@ pub fn find_binary(name: &str, in_home: &[&str], absolute: &[&str]) -> Option<Pa
         .iter()
         .filter_map(|relative| home.as_ref().map(|home| home.join(relative)));
     let fixed = absolute.iter().map(PathBuf::from);
-    on_path.chain(under_home).chain(fixed).find(|candidate| is_executable(candidate))
+    on_path
+        .chain(under_home)
+        .chain(fixed)
+        .find(|candidate| is_executable(candidate))
 }
 
 fn is_executable(path: &std::path::Path) -> bool {
