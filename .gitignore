@@ -35,3 +35,6 @@ target
 # Turborepo / Next
 .turbo
 .next
+
+# Local SSH test host (holds a private key)
+.linux-test-host/

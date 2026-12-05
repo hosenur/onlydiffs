@@ -8,7 +8,7 @@ See what your agent changed. Talk it through.
 
 | Path | What lives there |
 | --- | --- |
-| `apps/desktop` | Native Rune desktop app. The GPUI fallback is still available through `gpui/Cargo.toml`. |
+| `apps/desktop` | The desktop app, built with [Rune](https://github.com/anomalyco/rune). |
 | `crates/core` | Rust services for Git, repository files, watching, history, and agent channels. No UI dependency. |
 | `crates/agent` | Remote repository protocol and the Claude Code channel, packaged as a standalone Rust binary. |
 | `apps/web` | Next.js docs and blog. |
@@ -21,7 +21,18 @@ cd apps/desktop
 ONLYDIFFS_REPO_PATH=/path/to/repo cargo run
 ```
 
-Rune uses the toolchain pinned in `apps/desktop/rust-toolchain.toml`. You can also open a checkout by entering its path in the window. The prototype lists staged, unstaged, and untracked changes and shows text diffs in unified or split view.
+It uses the toolchain pinned in `apps/desktop/rust-toolchain.toml`. Without `ONLYDIFFS_REPO_PATH` it opens on your projects. A project is a name and one or more Git folders; the review lists staged, unstaged and untracked changes, shows unified or split diffs, and follows the folder as files change.
+
+Scripts and agents manage projects with JSON commands:
+
+```sh
+onlydiffs projects list
+onlydiffs projects create NAME FOLDER [FOLDER ...]
+onlydiffs projects add-folder PROJECT FOLDER
+onlydiffs projects remove-folder PROJECT FOLDER
+onlydiffs projects rename PROJECT NEW_NAME
+onlydiffs projects remove PROJECT
+```
 
 To render the built-in review fixture without opening a window, run this from `apps/desktop`:
 
@@ -29,14 +40,13 @@ To render the built-in review fixture without opening a window, run this from `a
 cargo run -- --scene review --snap /tmp/onlydiffs-review.png --tree /tmp/onlydiffs-review.json
 ```
 
-From the repo root, you can still run the GPUI app or test the repository services:
+Test the repository services from the repo root:
 
 ```sh
-cargo +stable run --locked --manifest-path apps/desktop/gpui/Cargo.toml -- /path/to/repo
 cargo test --locked --workspace --manifest-path crates/Cargo.toml
 ```
 
-GPUI still owns the signed `native-v*` macOS releases. Rune does not yet include the agent composer, settings, or updates. See [Rune migration notes](apps/desktop/RUNE-MIGRATION.md).
+`native-v*` tags build and sign the macOS release. The desktop app does not yet have the agent composer, settings or self-update; see [the migration notes](apps/desktop/RUNE-MIGRATION.md).
 
 ## Run the website
 

@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   check:
-    name: Web, GPUI and repository services
+    name: Web, desktop app and repository services
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -23,9 +23,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            apps/desktop/gpui
+            apps/desktop
             crates
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: cargo test --locked --workspace --manifest-path crates/Cargo.toml
-      - run: cargo +stable test --locked --manifest-path apps/desktop/gpui/Cargo.toml
+      - name: Desktop app (toolchain from rust-toolchain.toml)
+        working-directory: apps/desktop
+        run: cargo test --locked

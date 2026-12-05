@@ -8,16 +8,20 @@ use serde_json::{Value, json};
 use std::io;
 
 const USAGE: &str = "\
-onlydiffs-rune projects list
-onlydiffs-rune projects create NAME FOLDER [FOLDER ...]
-onlydiffs-rune projects add-folder PROJECT FOLDER
-onlydiffs-rune projects remove-folder PROJECT FOLDER
-onlydiffs-rune projects rename PROJECT NEW_NAME
-onlydiffs-rune projects remove PROJECT
+onlydiffs projects list
+onlydiffs projects create NAME FOLDER [FOLDER ...]
+onlydiffs projects add-folder PROJECT FOLDER
+onlydiffs projects remove-folder PROJECT FOLDER
+onlydiffs projects rename PROJECT NEW_NAME
+onlydiffs projects remove PROJECT
 
 PROJECT is a project ID or an unambiguous name. Removing a project or folder never touches the folders on disk.";
 
 pub fn run(args: Vec<String>) -> Option<i32> {
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Some(0);
+    }
     if args.first().map(String::as_str) != Some("projects") {
         return None;
     }

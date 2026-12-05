@@ -1,13 +1,10 @@
 # Rune migration
 
-**Recommendation: build a macOS local-review prototype, but keep GPUI as the release baseline.** At [dev pin `1b97903f6cc3bfe1fb316111a554648709b19898`][rune], Rune has the shell, virtual lists, diff rendering and native text input needed for review. The port is a new UI over the existing Rust backend, not a rewrite of Git or agent delivery. Large-file responsiveness, keyboard and VoiceOver review, and signed updates need evidence before replacing GPUI. SSH is separate follow-up work. These findings come from source inspection, not a benchmark of the prototype.
+**Status:** Rune is the desktop app. The GPUI app was removed after [`73551e8`][gpui-tree]; its sources remain the reference for what is still to port. The plain-Rust parts it shared are kept in `src/` for that: `agents/` (Claude and Codex session discovery and sending), `syntax/` (tree-sitter highlighting; `theme.rs` still holds GPUI's Vesper mapping), `triage/`, `explorer.rs` and `tabs.rs`. They are not compiled until a feature uses them.
 
-## Baseline and reusable code
+Still to port, in order: staging, syntax colours, the line composer with Claude Code (then Codex) delivery and the session picker, settings, and the signed updater.
 
-| | What it covers |
-| --- | --- |
-| **GPUI fallback (`gpui/Cargo.toml`)** | Local project picker, rail and recents; per-project preview and pinned tabs; keyboard file tree; watched refresh, triage and file staging; read-only unchanged files and syntax-coloured split/unified diffs with word changes; line composer with Claude Code/Codex routing and session status; theme, font and layout settings; signed macOS updater. See [`workspace.rs`], [`app.rs`], [`settings.rs`] and [`update.rs`]. |
-| **Retired Tauri (historical)** | The single-file Pierre diff and React Aria shell, command palette, Groq-assisted commit-all and project icons, OpenCode alongside Claude/Codex, pasted images, and the SSH project picker and transport. These are product history, not GPUI parity requirements or dependencies to restore. The `v*` workflow shipped macOS arm64, even though its bundle config listed other targets. See [the `0009989` tree][legacy], particularly its README and release workflow. |
+[gpui-tree]: https://github.com/hosenur/onlydiffs/tree/73551e8
 
 Use [`crates/core`] directly for repository identity, Git status/diff metadata, on-demand contents, stage/commit/history, tree/watch, attachments and agent operations. [`crates/agent`] runs the same services remotely over the [versioned CBOR protocol][protocol]. Reuse or extract GPUI's plain Rust [`engine.rs`], [`explorer.rs`], [`tabs.rs`], [`triage`] and [Tokio runtime bridge][tokio]; leave GPUI entities, views, styled text and input bindings behind. Split serialization from framework-specific rendering in [`projects.rs`] and [`settings.rs`]; preserve unknown project fields, including remote entries, and keep GPUI and Rune settings compatible or explicitly separate. Syntax capture IDs can carry over, but the [GPUI colour/style mapping][syntax] cannot. Compare composer behaviour before collapsing paths: GPUI's local session picker has routing behaviour beyond a generic status/send button.
 
@@ -41,16 +38,16 @@ Use [`crates/core`] directly for repository identity, Git status/diff metadata, 
 [core-diff]: ../../crates/core/src/services/diff.rs
 [protocol]: ../../crates/core/src/protocol.rs
 [agent]: ../../crates/agent/src/main.rs
-[`workspace.rs`]: ./src/workspace.rs
-[`app.rs`]: ./src/app.rs
-[`projects.rs`]: ./src/projects.rs
-[`settings.rs`]: ./src/settings.rs
+[`workspace.rs`]: https://github.com/hosenur/onlydiffs/blob/73551e8/apps/desktop/src/workspace.rs
+[`app.rs`]: https://github.com/hosenur/onlydiffs/blob/73551e8/apps/desktop/src/app.rs
+[`projects.rs`]: https://github.com/hosenur/onlydiffs/blob/73551e8/apps/desktop/src/projects.rs
+[`settings.rs`]: https://github.com/hosenur/onlydiffs/blob/73551e8/apps/desktop/src/settings.rs
 [`engine.rs`]: ./src/engine.rs
 [`explorer.rs`]: ./src/explorer.rs
 [`tabs.rs`]: ./src/tabs.rs
 [`triage`]: ./src/triage
-[tokio]: ./src/runtime.rs
+[tokio]: https://github.com/hosenur/onlydiffs/blob/73551e8/apps/desktop/src/runtime.rs
 [syntax]: ./src/syntax/theme.rs
-[`update.rs`]: ./src/update.rs
+[`update.rs`]: https://github.com/hosenur/onlydiffs/blob/73551e8/apps/desktop/src/update.rs
 [bundle]: ./scripts/bundle.sh
 [release]: ../../.github/workflows/release-native.yml

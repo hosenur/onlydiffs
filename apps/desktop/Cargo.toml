@@ -1,13 +1,13 @@
 [package]
-name = "onlydiffs-rune"
-version = "0.1.0"
+name = "onlydiffs"
+version = "0.1.1"
 edition = "2024"
 publish = false
 autoexamples = false
 
 [[bin]]
-name = "onlydiffs-rune"
-path = "src/rune/main.rs"
+name = "onlydiffs"
+path = "src/main.rs"
 
 [workspace]
 

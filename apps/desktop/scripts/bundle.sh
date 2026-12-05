@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the native app as a macOS bundle plus the archive the updater
+# Builds the Rune desktop app as a macOS bundle plus the archive the updater
 # downloads:
 #
 #   target/release/bundle/onlydiffs-native.app
@@ -13,11 +13,12 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$here"
 
-version=$(awk -F'"' '/^version = /{print $2; exit}' gpui/Cargo.toml)
+version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
 arch=$(uname -m)
 [ "$arch" = arm64 ] && arch=aarch64
 
-cargo +stable build --locked --manifest-path gpui/Cargo.toml --target-dir target --release
+# The toolchain comes from rust-toolchain.toml.
+cargo build --locked --release
 
 out=target/release/bundle
 app="$out/onlydiffs-native.app"

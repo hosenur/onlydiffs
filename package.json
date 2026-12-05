@@ -10,8 +10,7 @@
   ],
   "scripts": {
     "dev": "turbo run dev",
-    "dev:desktop": "cd apps/desktop && cargo run --",
-    "dev:gpui": "cargo +stable run --locked --manifest-path apps/desktop/gpui/Cargo.toml --",
+    "dev:desktop": "cd apps/desktop && cargo run --locked --",
     "dev:web": "turbo run dev --filter=@onlydiffs/web",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",

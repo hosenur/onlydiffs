@@ -1,264 +1,622 @@
-//! onlydiffs, the native build: GPUI on top of `onlydiffs-core`.
+#![forbid(unsafe_code)]
 
-mod agents;
-mod app;
-mod assets;
+mod ascii_wake;
+mod cli;
+#[allow(dead_code)]
 mod engine;
+mod file_icon;
+mod icons;
 mod projects;
-mod explorer;
-mod file_icons;
-#[rustfmt::skip]
-mod file_icons_table;
-mod runtime;
-mod settings;
-mod syntax;
-mod settings_view;
-mod tabs;
-mod text_input;
-mod theme;
-mod triage;
-mod update;
-mod workspace;
+mod review;
+mod view;
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
-use gpui::{
-    App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, prelude::*, px, size,
-};
-use onlydiffs_core::services::repository::Repository;
+use onlydiffs_core::contract::{ChangeStatus, FileChange, RepoDiff};
+use onlydiffs_core::services::watcher::RepoWatcher;
+use projects::{Project, Projects};
+use review::Patch;
+use rune::{App, AppSpec, ColorScheme, Latest, TextEdit, Titlebar};
 
+const WINDOW_SIZE: (f32, f32) = (960.0, 600.0);
+const MONO_FAMILY: &str = "GeistMono Nerd Font Mono";
+const MONO_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/nerd/GeistMonoNerdFontMono-Regular.otf"),
+    include_bytes!("../assets/fonts/nerd/GeistMonoNerdFontMono-Medium.otf"),
+];
 
-actions!(onlydiffs, [Quit]);
-
-/// The repository asked for at launch: the first argument, else
-/// `ONLYDIFFS_REPO_PATH`, resolved to the top of its work tree. `None` lets
-/// the window restore the project used last, or show the picker.
-fn requested_root() -> Option<String> {
-    let requested = std::env::args()
-        .nth(1)
-        .or_else(|| std::env::var("ONLYDIFFS_REPO_PATH").ok())?;
-    projects::resolve(&requested).ok()
+struct State {
+    path: TextEdit,
+    project_name: TextEdit,
+    home: bool,
+    projects: Vec<Project>,
+    active_project: Option<String>,
+    last_folder: HashMap<String, String>,
+    wake: ascii_wake::Wake,
+    repo: Option<RepoDiff>,
+    selected: Option<usize>,
+    patch: Option<Result<Patch, String>>,
+    opening: bool,
+    error: Option<String>,
+    split: bool,
+    generation: u64,
+    recent_load: Arc<Latest<std::io::Result<Vec<Project>>>>,
+    project_watch: Option<notify::RecommendedWatcher>,
+    repos: Latest<Result<(Project, RepoDiff), String>>,
+    /// Follows the open folder; a settled burst of writes reads it again.
+    repo_watcher: RepoWatcher,
+    /// Re-reads of the open folder, tagged with the root they read.
+    reloads: Arc<Latest<(String, Result<RepoDiff, String>)>>,
+    patches: Latest<(u64, Result<Patch, String>)>,
 }
 
-/// The top of the work tree `requested` is in, or `requested` itself when it
-/// is not in one.
-fn work_tree_top(requested: PathBuf) -> PathBuf {
-    Command::new("git")
-        .arg("-C")
-        .arg(&requested)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
-        .unwrap_or(requested)
+enum OpenRequest {
+    Quick(String),
+    Folder { project: Project, path: String },
+    Create { name: String, paths: Vec<String> },
 }
 
-/// Test hooks for the agent bridge, usable without the window:
-///
-/// ```text
-/// onlydiffs --agents <dir>                       what is running in <dir>
-/// onlydiffs --send claude|codex <dir> <message>  hand one of them a message
-/// onlydiffs --other-sessions <dir>               sessions elsewhere it could tie to
-/// onlydiffs --triage <dir>                       what triage makes of each change
-/// onlydiffs --check-update                      what the updater would find
-/// onlydiffs --version                           this build's version
-/// ```
-///
-/// `<dir>` is resolved to the top of its repository, as the window does.
-fn run_cli(args: &[String]) -> Option<i32> {
-    use agents::{claude, codex};
-
-    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime")
-            .block_on(future)
-    }
-    match args {
-        [flag] if flag == "--version" => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
-            Some(0)
+impl OpenRequest {
+    fn run(self) -> Result<(Project, RepoDiff), String> {
+        let store = Projects::current();
+        let (project, root, save) = match self {
+            Self::Quick(path) => {
+                let root = review::resolve(&path)?;
+                let existing = store.as_ref().and_then(|store| {
+                    store
+                        .list()
+                        .into_iter()
+                        .find(|project| project.folders.contains(&root))
+                });
+                let save = existing.is_none();
+                (
+                    existing.unwrap_or_else(|| Project::single(root.clone())),
+                    root,
+                    save,
+                )
+            }
+            Self::Folder { project, path } => (project, review::resolve(&path)?, false),
+            Self::Create { name, paths } => {
+                let project = Project::from_paths(&name, &paths)?;
+                let root = project.folders[0].clone();
+                (project, root, true)
+            }
+        };
+        let repo = review::load_repo(&root)?;
+        if save && let Some(store) = store {
+            store
+                .remember(&project)
+                .map_err(|error| format!("Couldn't save {}: {error}", project.name))?;
         }
-        [flag] if flag == "--check-update" => Some(update::check_from_cli()),
-        [flag, dir] if flag == "--agents" => Some(block_on(async move {
-            let root = work_tree_top(PathBuf::from(dir));
-            match claude::detect(&root).await {
-                claude::Detection::Sessions(sessions) if sessions.is_empty() => {
-                    println!("claude: none — {}", claude::explain_unreachable(&[]))
-                }
-                claude::Detection::Sessions(sessions) => {
-                    for s in &sessions {
-                        println!(
-                            "claude: pid {} {:?} in {} — {:?} — {}",
-                            s.pid,
-                            s.activity,
-                            s.cwd.display(),
-                            s.reach,
-                            s.name.as_deref().unwrap_or("")
-                        );
-                    }
-                }
-                other => println!("claude: {other:?}"),
-            }
-            match codex::detect(&root).await {
-                codex::Detection::Sessions(sessions) if sessions.is_empty() => {
-                    println!("codex: none — {}", codex::explain_unreachable(&[]))
-                }
-                codex::Detection::Sessions(sessions) => {
-                    for s in &sessions {
-                        println!(
-                            "codex: pid {} {:?} in {} — {:?} — {}",
-                            s.pid,
-                            s.activity,
-                            s.cwd.display(),
-                            s.reach,
-                            s.preview.as_deref().unwrap_or("")
-                        );
-                    }
-                }
-                other => println!("codex: {other:?}"),
-            }
-            0
-        })),
-        [flag, dir] if flag == "--other-sessions" => Some(block_on(async move {
-            let root = work_tree_top(PathBuf::from(dir));
-            let ties = agents::other_sessions(&root).await;
-            if ties.is_empty() {
-                println!("no session in another folder can take messages");
-            }
-            for tie in ties {
-                println!(
-                    "{} pid {} in {} — {}",
-                    tie.agent.name(),
-                    tie.pid,
-                    tie.folder(),
-                    tie.title.as_deref().unwrap_or("")
-                );
-            }
-            0
-        })),
-        [flag, dir] if flag == "--triage" => Some(block_on(async move {
-            let repo = Repository::local(work_tree_top(PathBuf::from(dir)));
-            let diff = match repo.diff().await {
-                Ok(diff) => diff,
-                Err(error) => {
-                    eprintln!("{}", error.message());
-                    return 1;
-                }
-            };
-            for file in diff.files {
-                if file.binary {
-                    println!("{:<52} binary, not judged", file.path);
-                    continue;
-                }
-                let contents = repo
-                    .file_contents(&file.path, file.old_path.as_deref(), file.status, file.staged)
-                    .await;
-                let Ok(contents) = contents else { continue };
-                let verdict = triage::judge(
-                    &file.path,
-                    &contents.old_contents.unwrap_or_default(),
-                    &contents.new_contents.unwrap_or_default(),
-                );
-                println!(
-                    "{:<52} {}",
-                    format!("{}{}", file.path, if file.staged { " (staged)" } else { "" }),
-                    verdict.map_or("no rule applies".to_owned(), |v| v.describe())
-                );
-            }
-            0
-        })),
-        [flag, agent, dir, message] if flag == "--send" => Some(block_on(async move {
-            let root = work_tree_top(PathBuf::from(dir));
-            let result = match agent.as_str() {
-                "claude" => match claude::detect(&root).await {
-                    claude::Detection::Sessions(sessions) => claude::send(&sessions, message)
-                        .await
-                        .map(|s| format!("sent to Claude pid {}", s.pid)),
-                    other => Err(format!("{other:?}")),
-                },
-                "codex" => match codex::detect(&root).await {
-                    codex::Detection::Sessions(sessions) => codex::send(&sessions, message)
-                        .await
-                        .map(|s| format!("sent to Codex pid {}", s.pid)),
-                    other => Err(format!("{other:?}")),
-                },
-                _ => Err("the agent is `claude` or `codex`".into()),
-            };
-            match result {
-                Ok(done) => {
-                    println!("{done}");
-                    0
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    1
-                }
-            }
-        })),
-        _ => None,
+        Ok((project, repo))
     }
+}
+
+impl State {
+    fn new(path: String) -> Self {
+        Self {
+            path: TextEdit::new(path),
+            project_name: TextEdit::new(""),
+            home: true,
+            projects: Vec::new(),
+            active_project: None,
+            last_folder: HashMap::new(),
+            wake: ascii_wake::Wake::default(),
+            repo: None,
+            selected: None,
+            patch: None,
+            opening: false,
+            error: None,
+            split: false,
+            generation: 0,
+            recent_load: Arc::new(Latest::default().debounce(Duration::from_millis(40))),
+            project_watch: None,
+            repos: Latest::default(),
+            repo_watcher: RepoWatcher::new(),
+            reloads: Arc::new(Latest::default()),
+            patches: Latest::default(),
+        }
+    }
+
+    fn open(&mut self) {
+        let path = self.path.text.trim().to_owned();
+        if path.is_empty() {
+            self.error = Some("Enter a repository path.".into());
+        } else {
+            self.request(OpenRequest::Quick(path));
+        }
+    }
+
+    fn projects(&mut self) {
+        self.repos.cancel();
+        self.opening = false;
+        self.error = None;
+        self.home = true;
+    }
+
+    fn current_project(&self) -> Option<&Project> {
+        let id = self.active_project.as_deref()?;
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    fn open_project(&mut self, id: &str) {
+        if self.active_project.as_deref() == Some(id) && self.repo.is_some() {
+            self.repos.cancel();
+            self.opening = false;
+            self.error = None;
+            self.home = false;
+            self.wake = ascii_wake::Wake::default();
+        } else if let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.id == id)
+            .cloned()
+        {
+            let path = self
+                .last_folder
+                .get(id)
+                .filter(|folder| project.folders.contains(folder))
+                .or_else(|| project.folders.first())
+                .cloned();
+            if let Some(path) = path {
+                self.request(OpenRequest::Folder { project, path });
+            }
+        }
+    }
+
+    fn open_folder(&mut self, path: &str) {
+        if self
+            .repo
+            .as_ref()
+            .is_some_and(|repo| repo.repo_path == path)
+        {
+            self.repos.cancel();
+            self.opening = false;
+            self.error = None;
+        } else if let Some(project) = self.current_project().cloned() {
+            self.request(OpenRequest::Folder {
+                project,
+                path: path.to_owned(),
+            });
+        }
+    }
+
+    fn choose_folders(&mut self, tx: &mut rune::Tx) {
+        tx.open_files(
+            rune::FileDialogOptions {
+                title: "Choose Git folders for the project".into(),
+                allow_directories: true,
+                ..Default::default()
+            },
+            |state: &mut Self, answer, _| match answer {
+                Ok(Some(paths)) if !paths.is_empty() => state.request(OpenRequest::Create {
+                    name: state.project_name.text.to_owned(),
+                    paths: paths
+                        .into_iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect(),
+                }),
+                Ok(Some(_)) => {}
+                Ok(None) => {}
+                Err(error) => state.error = Some(error.to_string()),
+            },
+        );
+    }
+
+    fn refresh(&mut self) {
+        if let Some(repo) = &self.repo {
+            reload(&self.reloads, repo.repo_path.clone());
+        }
+    }
+
+    /// Starts following `root`; re-watching the folder already followed is free.
+    fn watch(&self, root: &str) {
+        let reloads = Arc::clone(&self.reloads);
+        let path = root.to_owned();
+        self.repo_watcher
+            .watch(root.into(), move || reload(&reloads, path.clone()));
+    }
+
+    /// Takes a fresh read of the folder on screen without leaving the file being read:
+    /// the same file stays selected and its old diff stays up until the new one lands.
+    fn apply_reload(&mut self, repo: RepoDiff) {
+        let selected = self
+            .repo
+            .as_ref()
+            .and_then(|old| old.files.get(self.selected?))
+            .map(|file| file.id.clone());
+        let kept = selected.and_then(|id| repo.files.iter().position(|file| file.id == id));
+        let index = kept.or((!repo.files.is_empty()).then_some(0));
+        self.repo = Some(repo);
+        match index {
+            Some(index) => self.load_patch(index, kept.is_none()),
+            None => {
+                self.generation += 1;
+                self.selected = None;
+                self.patch = None;
+            }
+        }
+    }
+
+    fn request(&mut self, request: OpenRequest) {
+        self.opening = true;
+        self.error = None;
+        self.repos.request(request, OpenRequest::run);
+    }
+
+    fn select(&mut self, index: usize) {
+        self.load_patch(index, true);
+    }
+
+    fn load_patch(&mut self, index: usize, clear: bool) {
+        let Some(repo) = &self.repo else { return };
+        let Some(file) = repo.files.get(index).cloned() else {
+            return;
+        };
+        let root = repo.repo_path.clone();
+        self.selected = Some(index);
+        if clear {
+            self.patch = None;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.patches.request((root, file), move |(root, file)| {
+            (generation, review::load_patch(Path::new(&root), &file))
+        });
+    }
+
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(Ok(projects)) = self.recent_load.take()
+            && self.projects != projects
+        {
+            self.projects = projects;
+            if !self.home
+                && !self.opening
+                && let Some(id) = self.active_project.clone()
+            {
+                match self.current_project() {
+                    None => self.projects(),
+                    Some(project)
+                        if self
+                            .repo
+                            .as_ref()
+                            .is_some_and(|repo| !project.folders.contains(&repo.repo_path)) =>
+                    {
+                        self.active_project = None;
+                        self.open_project(&id);
+                    }
+                    _ => {}
+                }
+            }
+            changed = true;
+        }
+        if let Some(result) = self.repos.take() {
+            self.opening = false;
+            match result {
+                Ok((project, repo)) => {
+                    if !self.projects.iter().any(|known| known.id == project.id) {
+                        self.projects.push(project.clone());
+                    }
+                    self.last_folder
+                        .insert(project.id.clone(), repo.repo_path.clone());
+                    self.active_project = Some(project.id);
+                    self.project_name = TextEdit::new("");
+                    self.home = false;
+                    self.wake = ascii_wake::Wake::default();
+                    let previous = self
+                        .repo
+                        .as_ref()
+                        .filter(|old| old.repo_path == repo.repo_path)
+                        .and_then(|old| old.files.get(self.selected?))
+                        .and_then(|old| repo.files.iter().position(|file| file.id == old.id));
+                    self.generation += 1;
+                    self.selected = None;
+                    self.patch = None;
+                    let has_changes = !repo.files.is_empty();
+                    self.watch(&repo.repo_path);
+                    self.repo = Some(repo);
+                    if has_changes {
+                        self.select(previous.unwrap_or(0));
+                    }
+                }
+                Err(error) => self.error = Some(error),
+            }
+            changed = true;
+        }
+        if let Some((root, result)) = self.reloads.take()
+            && !self.opening
+            && self.repo.as_ref().is_some_and(|repo| repo.repo_path == root)
+        {
+            match result {
+                Ok(repo) => self.apply_reload(repo),
+                Err(error) => self.error = Some(error),
+            }
+            changed = true;
+        }
+        if let Some((generation, patch)) = self.patches.take()
+            && generation == self.generation
+        {
+            self.patch = Some(patch);
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn reload(reloads: &Latest<(String, Result<RepoDiff, String>)>, root: String) {
+    reloads.request(root, |root| {
+        let result = review::load_repo(&root);
+        (root, result)
+    });
+}
+
+fn fixture(state: &mut State) {
+    state.home = false;
+    projects_fixture(state);
+    state.active_project = state.projects.first().map(|project| project.id.clone());
+    let before = "pub fn review(change: &Change) -> Verdict {\n    let score = change.risk();\n    if score > 5 {\n        return Verdict::Inspect;\n    }\n    Verdict::Approve\n}\n";
+    let after = "pub fn review(change: &Change) -> Verdict {\n    let score = change.risk();\n    if change.touches_config() || score > 3 {\n        return Verdict::Inspect;\n    }\n    Verdict::Approve\n}\n";
+    let file = |path: &str, staged, additions, deletions| FileChange {
+        id: path.into(),
+        path: path.into(),
+        old_path: None,
+        status: ChangeStatus::Modified,
+        staged,
+        additions,
+        deletions,
+        binary: false,
+        error: None,
+    };
+    state.path = TextEdit::new("~/Code/review-workbench");
+    state.repo = Some(RepoDiff {
+        repo_path: "/Code/review-workbench".into(),
+        branch: "feature/review-rules".into(),
+        head: "7b31d49".into(),
+        files: vec![
+            file("src/review/rules.rs", false, 1, 1),
+            file("src/review/mod.rs", false, 4, 2),
+            file("tests/review_rules.rs", true, 12, 0),
+        ],
+    });
+    state.selected = Some(0);
+    state.patch = Some(Ok(Patch::Text(engine::diff_texts(
+        before,
+        after,
+        engine::CONTEXT_LINES,
+    ))));
+}
+
+fn projects_fixture(state: &mut State) {
+    let mut workbench = Project::single("/Code/review-workbench".into());
+    workbench.folders.push("/Code/shared-ui".into());
+    state.projects = vec![
+        workbench,
+        Project::single("/Code/site".into()),
+        Project::single("/Code/rust-tools".into()),
+    ];
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = run_cli(&args) {
-        std::process::exit(code);
+    if let Some(status) = cli::run(std::env::args().skip(1).collect()) {
+        std::process::exit(status);
+    }
+    // Register alongside Rune's built-in Inter, so only the mono family changes.
+    for font in MONO_FONTS {
+        rune::text::add_font(*font);
+    }
+    let initial = std::env::var("ONLYDIFFS_REPO_PATH").unwrap_or_default();
+    let app = App::new(AppSpec::<State> {
+        families: ("Inter", MONO_FAMILY),
+        setup: Some(|state, waker| {
+            state.recent_load.set_waker(waker.clone());
+            state.repos.set_waker(waker.clone());
+            state.reloads.set_waker(waker.clone());
+            state.patches.set_waker(waker);
+        }),
+        poll: Some(|state, now, tx| {
+            let repo_changed = state.poll();
+            let wake_changed = state.home && state.wake.tick(now, tx);
+            repo_changed || wake_changed
+        }),
+        scenes: &[("review", fixture), ("projects", projects_fixture)],
+        ..AppSpec::new(
+            "onlydiffs",
+            WINDOW_SIZE,
+            || State::new(String::new()),
+            view::view,
+        )
+    })
+    .color_scheme(ColorScheme::Dark)
+    .titlebar(Titlebar::new(view::TOOLBAR_HEIGHT));
+    let handle = app.handle();
+    app.init(move || State::new(initial.clone()))
+        .on_ready(move |_| {
+            handle.update(|state, _| {
+                if let Some(store) = Projects::current() {
+                    let load = Arc::clone(&state.recent_load);
+                    let watch_store = store.clone();
+                    match store
+                        .watch(move || load.request(watch_store.clone(), |store| store.try_list()))
+                    {
+                        Ok(watcher) => state.project_watch = Some(watcher),
+                        Err(error) => eprintln!("Couldn't watch projects: {error}"),
+                    }
+                    state.recent_load.request(store, |store| store.try_list());
+                }
+                if !state.path.text.is_empty() && state.repo.is_none() {
+                    state.open();
+                }
+            })
+        })
+        .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn bundled_nerd_font_faces_share_the_mono_family() {
+        for font in MONO_FONTS {
+            assert!(
+                rune::text::add_font(*font)
+                    .iter()
+                    .any(|family| family == MONO_FAMILY)
+            );
+        }
     }
 
-    let initial = requested_root();
-
-    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
-        cx.set_global(settings::Settings::load());
-        cx.text_system()
-            .add_fonts(assets::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect())
-            .expect("the bundled fonts load");
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.bind_keys(text_input::bindings());
-        cx.bind_keys(app::bindings());
-        cx.bind_keys(settings_view::bindings());
-        cx.bind_keys(workspace::bindings());
-        cx.on_action(|_: &settings_view::OpenSettings, cx| settings_view::open(cx));
-        update::init(cx);
-        cx.set_menus(vec![Menu {
-            name: "onlydiffs".into(),
-            items: vec![
-                MenuItem::action("Check for Updates…", update::CheckForUpdates),
-                MenuItem::action("Settings…", settings_view::OpenSettings),
-                MenuItem::separator(),
-                MenuItem::action("Quit onlydiffs", Quit),
-            ],
-        }]);
-        // One window; closing it ends the app rather than leaving a dock icon
-        // with nothing behind it.
-        cx.on_window_closed(|cx| {
-            // Closing Settings leaves the app running; closing the main
-            // window quits, Settings and all.
-            let main_open = cx.windows().iter().any(|w| w.downcast::<workspace::Workspace>().is_some());
-            if !main_open {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("onlydiffs".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
+    #[test]
+    fn toggling_split_keeps_the_selected_file() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            view::view,
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
             },
-            |window, cx| cx.new(|cx| workspace::Workspace::new(initial, window, cx)),
-        )
-        .expect("the window opens");
-        cx.activate(true);
-    });
+        );
+        rt.frame(0.0);
+        assert!(rt.find("diff/src/review/rules.rs/false").is_some());
+
+        let (x, y) = rt.find("split").expect("split button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.split);
+        assert_eq!(rt.state.selected, Some(0));
+        assert!(rt.find("diff/src/review/rules.rs/true").is_some());
+    }
+
+    fn poll_until(state: &mut State, done: impl Fn(&State) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            state.poll();
+            if done(state) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn writing_to_the_open_folder_updates_the_review() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            )
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        let mut state = State::new(String::new());
+        state.request(OpenRequest::Folder {
+            project: Project::single(root.to_string_lossy().into_owned()),
+            path: root.to_string_lossy().into_owned(),
+        });
+        assert!(
+            poll_until(&mut state, |s| s
+                .repo
+                .as_ref()
+                .is_some_and(|repo| repo.files.len() == 1)),
+            "open: {:?} {:?}",
+            state.error,
+            state.repo.as_ref().map(|repo| &repo.files)
+        );
+        // Let the watch go live before writing.
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+        assert!(
+            poll_until(&mut state, |s| s
+                .repo
+                .as_ref()
+                .is_some_and(|repo| repo.files.len() == 2)),
+            "the new file should appear without a refresh"
+        );
+        assert_eq!(state.selected, Some(0));
+    }
+
+    #[test]
+    fn a_reload_keeps_the_file_being_read_and_its_diff() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        state.selected = Some(1);
+        let mut repo = state.repo.clone().unwrap();
+        // A new file sorts in ahead of the one being read.
+        let mut added = repo.files[0].clone();
+        added.id = "src/aaa.rs".into();
+        added.path = "src/aaa.rs".into();
+        repo.files.insert(0, added);
+        let generation = state.generation;
+        state.apply_reload(repo);
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(
+            state.repo.as_ref().unwrap().files[2].id,
+            "src/review/mod.rs"
+        );
+        assert!(state.patch.is_some(), "the old diff stays up until the new one lands");
+        assert!(state.generation > generation, "a stale patch reply is discarded");
+
+        let mut clean = state.repo.clone().unwrap();
+        clean.files.clear();
+        state.apply_reload(clean);
+        assert_eq!(state.selected, None);
+        assert!(state.patch.is_none());
+    }
+
+    #[test]
+    fn projects_button_returns_to_the_picker_and_keeps_the_review() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            view::view,
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("project-home").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("ascii-wake").is_some());
+        assert!(rt.find("project-bar").is_none());
+        assert_eq!(rt.state.selected, Some(0));
+        let id = rt.state.projects[0].id.clone();
+        let (x, y) = rt.find(&format!("project/{id}")).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("project-bar").is_some());
+        assert!(rt.find("folder//Code/shared-ui").is_some());
+        assert!(rt.find("diff/src/review/rules.rs/false").is_some());
+    }
 }

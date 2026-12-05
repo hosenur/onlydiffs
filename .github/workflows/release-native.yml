@@ -1,6 +1,6 @@
 name: Release (native)
 
-# Pushing `native-v0.1.1` builds the GPUI app and opens a draft *prerelease*.
+# Pushing `native-v0.1.1` builds the desktop app and opens a draft *prerelease*.
 # Publishing it is what installed copies see (drafts are hidden from the
 # unauthenticated API the updater reads). Keep these tags separate from
 # historical desktop releases for older installed copies.
@@ -26,9 +26,9 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#native-v}"
-          cargo=$(awk -F'"' '/^version = /{print $2; exit}' apps/desktop/gpui/Cargo.toml)
+          cargo=$(awk -F'"' '/^version = /{print $2; exit}' apps/desktop/Cargo.toml)
           if [ "$tag" != "$cargo" ]; then
-            echo "::error::Tag native-v$tag does not match apps/desktop/gpui/Cargo.toml ($cargo)."
+            echo "::error::Tag native-v$tag does not match apps/desktop/Cargo.toml ($cargo)."
             exit 1
           fi
 
@@ -40,11 +40,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/gpui -> ../target
+          workspaces: apps/desktop
 
       - name: Test
         working-directory: apps/desktop
-        run: cargo +stable test --locked --manifest-path gpui/Cargo.toml --target-dir target
+        run: cargo test --locked
 
       - name: Bundle and sign
         working-directory: apps/desktop
@@ -64,6 +64,6 @@ jobs:
           out=apps/desktop/target/release/bundle
           gh release create "$GITHUB_REF_NAME" --draft --prerelease \
             --title "onlydiffs native ${GITHUB_REF_NAME#native-}" \
-            --notes "Native (GPUI) build. Installed copies update themselves once this is published." \
+            --notes "Desktop (Rune) build. Copies with the updater move to it once this is published; this build does not update itself yet." \
             "$out"/onlydiffs-native-aarch64.app.tar.gz \
             "$out"/onlydiffs-native-aarch64.app.tar.gz.sig
