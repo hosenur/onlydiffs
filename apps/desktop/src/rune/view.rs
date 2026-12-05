@@ -1,7 +1,9 @@
 use onlydiffs_core::contract::{ChangeStatus, FileChange};
 use rune::color::hex;
 use rune::tok::type_;
-use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text, text_input};
+use rune::{
+    Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, col, el, icon, row, text, text_input,
+};
 
 use crate::State;
 use crate::engine::{Line, Row, RowKind, SplitRow};
@@ -47,7 +49,7 @@ impl Palette {
         Self {
             base: color("#101010"),
             surface: color("#161616"),
-            border: color("#282828"),
+            border: color("#1c1c1c"),
             input: color("#1c1c1c"),
             selected: color("#232323"),
             hover: color("#282828"),
@@ -133,7 +135,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .center_y()
         .fill(p.base)
         .window_drag()
-        .child(text("onlydiffs").font(type_::TITLE).color(p.text).pr(3.0))
+        .child(home_button(s, p))
         .child(el().grow(1.0));
     if let Some(repo) = s.repo.as_ref().filter(|_| !s.home) {
         toolbar = toolbar
@@ -192,13 +194,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(
             col()
                 .px(8.0)
-                .py(4.0)
-                .gap(1.0)
+                .pt(4.0)
+                .pb(8.0)
+                .gap(3.0)
                 .child(
                     row()
                         .w_full()
-                        .gap(4.0)
+                        .gap(5.0)
                         .center_y()
+                        .child(
+                            icon(&crate::icons::FOLDER, 14.0)
+                                .color(p.text)
+                                .a11y_hidden(),
+                        )
                         .child(
                             text(repo_name)
                                 .font(type_::TITLE)
@@ -209,10 +217,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(label(format!("{} changed", repo.files.len()), p.muted)),
                 )
                 .child(
-                    text(repo.branch.clone())
-                        .font(SMALL.mono())
-                        .color(p.accent)
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .gap(5.0)
+                        .center_y()
+                        .child(
+                            icon(&crate::icons::BRANCH, 14.0)
+                                .color(p.accent)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(repo.branch.clone())
+                                .font(SMALL.mono())
+                                .color(p.accent)
+                                .grow(1.0)
+                                .truncate(),
+                        ),
                 ),
         )
         .children(
@@ -352,21 +372,29 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(project_tabs(s, p))
 }
 
-fn project_tabs(s: &State, p: Palette) -> El {
-    let home = el()
-        .key("project-home")
-        .size(28.0, CONTROL_HEIGHT)
+/// The app name; inside a project it is the way back to all projects.
+fn home_button(s: &State, p: Palette) -> El {
+    let title = text("onlydiffs").font(type_::TITLE).color(p.text);
+    if s.home {
+        return title.pr(3.0);
+    }
+    el().key("project-home")
         .role("button")
         .label("All projects")
         .help("All projects")
         .focusable(true)
         .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(5.0)
         .radius(4.0)
         .center()
-        .focus_ring(1.0, 1.0, p.accent)
         .hover(p.hover)
-        .child(crate::ascii_wake::mark(p.text))
-        .on_press(State::projects);
+        .child(title)
+        .on_press(State::projects)
+}
+
+fn project_tabs(s: &State, p: Palette) -> El {
     let tabs = s.projects.iter().map(|project| {
         let active = s.active_project.as_deref() == Some(project.id.as_str());
         let id = project.id.clone();
@@ -408,7 +436,6 @@ fn project_tabs(s: &State, p: Palette) -> El {
                 .px(4.0)
                 .center_y()
                 .gap(4.0)
-                .child(home)
                 .child(
                     row()
                         .key("project-tabs")

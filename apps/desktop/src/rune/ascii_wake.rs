@@ -58,28 +58,6 @@ fn density([x, y]: Point) -> f32 {
     }
 }
 
-/// A small, static version for the project rail's home button.
-pub fn mark(ink: Color) -> El {
-    let dots = (0..9).flat_map(|row| {
-        (0..9).filter_map(move |col| {
-            let x = (col as f32 + 0.5 + (row % 2) as f32 * 0.5) * 2.0;
-            let y = (row as f32 + 0.5) * 2.2;
-            let mask = density([(x - 9.5) * 12.4, (y - 9.9) * 11.8]);
-            if mask == 0.0 {
-                return None;
-            }
-            let r = 0.88 * mask.sqrt();
-            Some(
-                el().size(r * 2.0, r * 2.0)
-                    .radius(r)
-                    .fill(ink)
-                    .absolute(x - r, y - r),
-            )
-        })
-    });
-    el().size(19.0, 20.0).a11y_hidden().children(dots)
-}
-
 fn cells() -> &'static [Cell] {
     static CELLS: OnceLock<Vec<Cell>> = OnceLock::new();
     CELLS.get_or_init(|| {

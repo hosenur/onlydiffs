@@ -7,6 +7,7 @@ mod cli;
 #[path = "../engine.rs"]
 mod engine;
 mod file_icon;
+mod icons;
 mod projects;
 mod review;
 mod view;
