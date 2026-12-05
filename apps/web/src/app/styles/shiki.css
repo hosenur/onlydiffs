@@ -6,7 +6,8 @@
   --shiki-light-bg: var(--color-white);
   --shiki: var(--shiki-light-bg);
 }
-.dark {
+.dark,
+:root:has([data-docs-theme]) {
   --shiki-dark-bg: var(--color-muted);
   --shiki: var(--shiki-dark-bg);
 }
@@ -14,8 +15,10 @@
 @layer components {
   .shiki {color: var(--shiki-light)}
   .shiki span {color: var(--shiki-light) }
-  .dark .shiki {color: var(--shiki-dark) }
-  .dark .shiki span {color: var(--shiki-dark) }
+  :is(.dark, :root:has([data-docs-theme])) .shiki,
+  :is(.dark, :root:has([data-docs-theme])) .shiki span {
+    color: var(--shiki-dark);
+  }
   .shiki code {
     display: block;
     font-size: 0;

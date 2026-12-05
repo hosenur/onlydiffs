@@ -53,7 +53,7 @@ export function Navigation({ docsTree }: { docsTree?: PageTreeRoot }) {
                   <Keyboard className="ml-2">⌘k</Keyboard>
                 </Button>
               )}
-              <ThemeSwitcher />
+              {docsTree ? null : <ThemeSwitcher />}
               <Button isCircle intent="plain" size="sq-sm" aria-label="Github">
                 <GithubIcon />
               </Button>

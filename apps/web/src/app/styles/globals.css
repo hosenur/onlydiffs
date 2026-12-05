@@ -12,14 +12,14 @@
 @source "../../../../../packages/ui/src";
 
 @plugin "tailwindcss-react-aria-components";
-@custom-variant dark (&:is(.dark *));
+@custom-variant dark (&:is(.dark *, :root:has([data-docs-theme]) *));
 
 @theme inline {
   /* The gap between an icon and the text beside it. Defined per app rather
      than in @onlydiffs/ui, which ships source and no stylesheet — but the kit's
      components spend it (`gap-x-icon` in button and badge, `--spacing-icon` in
      dropdown), so an app that imports them and omits this closes those gaps to
-     nothing. Keep in step with apps/desktop/src/index.css. */
+     nothing. */
   --spacing-icon: 0.375rem;
 
   --font-sans:
@@ -167,7 +167,8 @@
   --radius: 0.5rem;
 }
 
-.dark {
+.dark,
+:root:has([data-docs-theme]) {
   --bg: oklch(0.178 0.008 223.9);
   --fg: oklch(0.987 0.002 197.1);
   --card: oklch(0.218 0.008 223.9);
@@ -220,6 +221,12 @@
   --chart-3: oklch(0.746 0.16 232.661);
   --chart-4: oklch(0.828 0.111 230.318);
   --chart-5: oklch(0.901 0.058 230.902);
+}
+
+/* Set this at the root so dialogs rendered in a portal use the docs palette too. */
+:root:has([data-docs-theme]) {
+  --bg: var(--color-neutral-900);
+  color-scheme: dark !important;
 }
 
 @layer base {

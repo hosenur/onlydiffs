@@ -2,8 +2,8 @@ name: Release (native)
 
 # Pushing `native-v0.1.1` builds the GPUI app and opens a draft *prerelease*.
 # Publishing it is what installed copies see (drafts are hidden from the
-# unauthenticated API the updater reads). It stays a prerelease so
-# `releases/latest` keeps pointing at the Tauri app, whose updater follows it.
+# unauthenticated API the updater reads). Keep these tags separate from
+# historical desktop releases for older installed copies.
 on:
   push:
     tags:
@@ -26,9 +26,9 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#native-v}"
-          cargo=$(awk -F'"' '/^version = /{print $2; exit}' apps/native/Cargo.toml)
+          cargo=$(awk -F'"' '/^version = /{print $2; exit}' apps/desktop/gpui/Cargo.toml)
           if [ "$tag" != "$cargo" ]; then
-            echo "::error::Tag native-v$tag does not match apps/native/Cargo.toml ($cargo)."
+            echo "::error::Tag native-v$tag does not match apps/desktop/gpui/Cargo.toml ($cargo)."
             exit 1
           fi
 
@@ -40,17 +40,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/native
-
-      # Only for `tauri signer sign`.
-      - run: bun install --frozen-lockfile
+          workspaces: apps/desktop/gpui -> ../target
 
       - name: Test
-        working-directory: apps/native
-        run: cargo test
+        working-directory: apps/desktop
+        run: cargo +stable test --locked --manifest-path gpui/Cargo.toml --target-dir target
 
       - name: Bundle and sign
-        working-directory: apps/native
+        working-directory: apps/desktop
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -64,7 +61,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          out=apps/native/target/release/bundle
+          out=apps/desktop/target/release/bundle
           gh release create "$GITHUB_REF_NAME" --draft --prerelease \
             --title "onlydiffs native ${GITHUB_REF_NAME#native-}" \
             --notes "Native (GPUI) build. Installed copies update themselves once this is published." \

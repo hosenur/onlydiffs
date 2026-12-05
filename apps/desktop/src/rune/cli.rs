@@ -1,0 +1,103 @@
+//! Local, JSON-only project commands for scripts and coding agents.
+
+use crate::{
+    projects::{Project, Projects},
+    review,
+};
+use serde_json::{Value, json};
+use std::io;
+
+const USAGE: &str = "\
+onlydiffs-rune projects list
+onlydiffs-rune projects create NAME FOLDER [FOLDER ...]
+onlydiffs-rune projects add-folder PROJECT FOLDER
+onlydiffs-rune projects remove-folder PROJECT FOLDER
+onlydiffs-rune projects rename PROJECT NEW_NAME
+
+PROJECT is a project ID or an unambiguous name. Folder removal only changes project membership.";
+
+pub fn run(args: Vec<String>) -> Option<i32> {
+    if args.first().map(String::as_str) != Some("projects") {
+        return None;
+    }
+    let result = match args.get(1).map(String::as_str) {
+        None | Some("-h" | "--help" | "help") => {
+            println!("{USAGE}");
+            return Some(0);
+        }
+        Some(_) => Projects::current()
+            .ok_or_else(|| "No project state directory.".into())
+            .and_then(|store| command(&store, &args[1..])),
+    };
+    Some(match result {
+        Ok(value) => {
+            println!("{value}");
+            0
+        }
+        Err(error) => {
+            println!("{}", json!({ "error": error }));
+            1
+        }
+    })
+}
+
+fn command(store: &Projects, args: &[String]) -> Result<Value, String> {
+    let bad = |error: io::Error| error.to_string();
+    let value = |project| serde_json::to_value(project).map_err(|error| error.to_string());
+    let (action, args) = args.split_first().ok_or(USAGE)?;
+    match (action.as_str(), args) {
+        ("list", []) => {
+            serde_json::to_value(store.try_list().map_err(bad)?).map_err(|error| error.to_string())
+        }
+        ("create", [name, paths @ ..]) if !paths.is_empty() => {
+            let project = Project::from_paths(name, paths)?;
+            store.remember(&project).map_err(bad)?;
+            value(project)
+        }
+        ("add-folder", [selector, path]) => {
+            let root = review::resolve(path)?;
+            value(
+                store
+                    .edit(selector, |project| {
+                        if !project.folders.contains(&root) {
+                            project.folders.push(root);
+                        }
+                        Ok(())
+                    })
+                    .map_err(bad)?,
+            )
+        }
+        ("remove-folder", [selector, path]) => {
+            let resolved = review::resolve(path).ok();
+            value(
+                store
+                    .edit(selector, |project| {
+                        let index = project
+                            .folders
+                            .iter()
+                            .position(|folder| folder == path || resolved.as_ref() == Some(folder))
+                            .ok_or_else(|| {
+                                io::Error::other(format!("Folder is not in the project: {path}"))
+                            })?;
+                        if project.folders.len() == 1 {
+                            return Err(io::Error::other(
+                                "A project must keep at least one Git folder.",
+                            ));
+                        }
+                        project.folders.remove(index);
+                        Ok(())
+                    })
+                    .map_err(bad)?,
+            )
+        }
+        ("rename", [selector, name]) if !name.trim().is_empty() => value(
+            store
+                .edit(selector, |project| {
+                    project.name = name.trim().to_owned();
+                    Ok(())
+                })
+                .map_err(bad)?,
+        ),
+        _ => Err(format!("Invalid project command.\n{USAGE}")),
+    }
+}

@@ -27,14 +27,6 @@
         "^build"
       ]
     },
-    "dist": {
-      "dependsOn": [
-        "build"
-      ],
-      "outputs": [
-        "src-tauri/target/release/bundle/**"
-      ]
-    },
     "dev": {
       "cache": false,
       "persistent": true

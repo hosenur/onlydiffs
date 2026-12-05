@@ -10,13 +10,14 @@
   ],
   "scripts": {
     "dev": "turbo run dev",
-    "dev:desktop": "turbo run dev --filter=@onlydiffs/desktop",
+    "dev:desktop": "cd apps/desktop && cargo run --",
+    "dev:gpui": "cargo +stable run --locked --manifest-path apps/desktop/gpui/Cargo.toml --",
     "dev:web": "turbo run dev --filter=@onlydiffs/web",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "lint": "oxlint",
-    "dist": "turbo run dist --filter=@onlydiffs/desktop"
+    "dist": "bash apps/desktop/scripts/bundle.sh"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.80.0",

@@ -37,7 +37,13 @@ const sections = [
   },
 ] as const
 
-export function Footer({ className }: { className?: string }) {
+export function Footer({
+  className,
+  showThemeSwitcher = true,
+}: {
+  className?: string
+  showThemeSwitcher?: boolean
+}) {
   return (
     <footer className={twMerge("mt-6 border-t bg-bg py-10 lg:ml-28", className)}>
       <div className="grid gap-10 sm:grid-cols-[1fr_2fr]">
@@ -66,7 +72,7 @@ export function Footer({ className }: { className?: string }) {
         <p className="text-muted-fg text-sm/6">
           &copy; {new Date().getFullYear()} {app.name}
         </p>
-        <ThemeSwitcherFooter />
+        {showThemeSwitcher ? <ThemeSwitcherFooter /> : null}
       </div>
     </footer>
   )
