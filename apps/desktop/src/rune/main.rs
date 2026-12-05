@@ -612,7 +612,8 @@ mod tests {
         assert!(rt.find("ascii-wake").is_some());
         assert!(rt.find("project-bar").is_none());
         assert_eq!(rt.state.selected, Some(0));
-        let (x, y) = rt.find("project/folder:/Code/review-workbench").unwrap();
+        let id = rt.state.projects[0].id.clone();
+        let (x, y) = rt.find(&format!("project/{id}")).unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);

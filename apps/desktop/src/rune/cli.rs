@@ -13,8 +13,9 @@ onlydiffs-rune projects create NAME FOLDER [FOLDER ...]
 onlydiffs-rune projects add-folder PROJECT FOLDER
 onlydiffs-rune projects remove-folder PROJECT FOLDER
 onlydiffs-rune projects rename PROJECT NEW_NAME
+onlydiffs-rune projects remove PROJECT
 
-PROJECT is a project ID or an unambiguous name. Folder removal only changes project membership.";
+PROJECT is a project ID or an unambiguous name. Removing a project or folder never touches the folders on disk.";
 
 pub fn run(args: Vec<String>) -> Option<i32> {
     if args.first().map(String::as_str) != Some("projects") {
@@ -98,6 +99,7 @@ fn command(store: &Projects, args: &[String]) -> Result<Value, String> {
                 })
                 .map_err(bad)?,
         ),
+        ("remove", [selector]) => value(store.remove(selector).map_err(bad)?),
         _ => Err(format!("Invalid project command.\n{USAGE}")),
     }
 }
