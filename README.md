@@ -40,6 +40,8 @@ To render the built-in review fixture without opening a window, run this from `a
 cargo run -- --scene review --snap /tmp/onlydiffs-review.png --tree /tmp/onlydiffs-review.json
 ```
 
+`onlydiffs rex-sessions` lists Claude Code, Codex and OpenCode processes running directly in local [Rex](https://www.superlogical.com/rex) panes, with the session and pane IDs to reach them. It reads foreground process metadata only: it does not start Rex, send terminal input, or look inside tmux or Zellij.
+
 Test the repository services from the repo root:
 
 ```sh

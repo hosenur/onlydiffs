@@ -5,6 +5,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod rex;
 pub mod summary;
 
 use std::collections::HashMap;

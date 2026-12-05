@@ -15,9 +15,11 @@ onlydiffs projects remove-folder PROJECT FOLDER
 onlydiffs projects rename PROJECT NEW_NAME
 onlydiffs projects remove PROJECT
 onlydiffs sessions [FOLDER ...]
+onlydiffs rex-sessions
 
 PROJECT is a project ID or an unambiguous name. Removing a project or folder never touches the folders on disk.
-`sessions` lists the Claude Code sessions the app can message, those in FOLDERs first.";
+`sessions` lists the Claude Code sessions the app can message, those in FOLDERs first.
+`rex-sessions` lists Claude Code, Codex and OpenCode running directly in local Rex panes.";
 
 pub fn run(args: Vec<String>) -> Option<i32> {
     if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
@@ -42,6 +44,34 @@ pub fn run(args: Vec<String>) -> Option<i32> {
             .collect();
         println!("{}", Value::Array(list));
         return Some(0);
+    }
+    if args.first().map(String::as_str) == Some("rex-sessions") {
+        return Some(
+            match review::runtime().block_on(crate::agents::rex::discover()) {
+                Ok(sessions) => {
+                    let list: Vec<Value> = sessions
+                        .into_iter()
+                        .map(|session| {
+                            json!({
+                                "agent": session.agent.name(),
+                                "pid": session.pid,
+                                "cwd": session.cwd,
+                                "session_id": session.session_id,
+                                "session_label": session.session_label,
+                                "block_id": session.block_id,
+                                "block_label": session.block_label,
+                            })
+                        })
+                        .collect();
+                    println!("{}", Value::Array(list));
+                    0
+                }
+                Err(error) => {
+                    println!("{}", json!({ "error": error }));
+                    1
+                }
+            },
+        );
     }
     if args.first().map(String::as_str) != Some("projects") {
         return None;
