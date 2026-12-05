@@ -108,10 +108,11 @@ fn path_input(s: &State, p: Palette) -> El {
         .color(p.text)
         .caret(p.text, p.selection)
         .focus_ring(1.0, 1.0, p.accent)
+        .single_line()
         .grow(1.0)
         .min_w(0.0)
-        .h(CONTROL_HEIGHT)
         .px(7.0)
+        .py(4.0)
         .radius(4.0)
         .fill(p.input)
         .on_edit(|s: &mut State| &mut s.path)
@@ -431,10 +432,11 @@ fn project_name_input(s: &State, p: Palette) -> El {
         .color(p.text)
         .caret(p.text, p.selection)
         .focus_ring(1.0, 1.0, p.accent)
-        .h(CONTROL_HEIGHT)
+        .single_line()
         .grow(1.0)
         .min_w(0.0)
         .px(7.0)
+        .py(4.0)
         .radius(4.0)
         .fill(p.input)
         .on_edit(|s: &mut State| &mut s.project_name)
@@ -709,7 +711,13 @@ fn fold(hidden: u32, p: Palette) -> El {
         .px(7.0)
         .center_y()
         .fill(p.surface)
-        .child(label(format!("···  {hidden} unchanged lines"), p.muted))
+        .child(label(
+            format!(
+                "···  {hidden} unchanged {}",
+                if hidden == 1 { "line" } else { "lines" }
+            ),
+            p.muted,
+        ))
 }
 
 fn line(value: Option<&Line>, left_side: bool, p: Palette) -> El {

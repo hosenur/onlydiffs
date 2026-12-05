@@ -14,6 +14,7 @@ mod view;
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use onlydiffs_core::contract::{ChangeStatus, FileChange, RepoDiff};
+use onlydiffs_core::services::watcher::RepoWatcher;
 use projects::{Project, Projects};
 use review::Patch;
 use rune::{App, AppSpec, ColorScheme, Latest, TextEdit, Titlebar};
@@ -43,6 +44,10 @@ struct State {
     recent_load: Arc<Latest<std::io::Result<Vec<Project>>>>,
     project_watch: Option<notify::RecommendedWatcher>,
     repos: Latest<Result<(Project, RepoDiff), String>>,
+    /// Follows the open folder; a settled burst of writes reads it again.
+    repo_watcher: RepoWatcher,
+    /// Re-reads of the open folder, tagged with the root they read.
+    reloads: Arc<Latest<(String, Result<RepoDiff, String>)>>,
     patches: Latest<(u64, Result<Patch, String>)>,
 }
 
@@ -108,6 +113,8 @@ impl State {
             recent_load: Arc::new(Latest::default().debounce(Duration::from_millis(40))),
             project_watch: None,
             repos: Latest::default(),
+            repo_watcher: RepoWatcher::new(),
+            reloads: Arc::new(Latest::default()),
             patches: Latest::default(),
         }
     }
@@ -199,9 +206,35 @@ impl State {
 
     fn refresh(&mut self) {
         if let Some(repo) = &self.repo {
-            let path = repo.repo_path.clone();
-            if let Some(project) = self.current_project().cloned() {
-                self.request(OpenRequest::Folder { project, path });
+            reload(&self.reloads, repo.repo_path.clone());
+        }
+    }
+
+    /// Starts following `root`; re-watching the folder already followed is free.
+    fn watch(&self, root: &str) {
+        let reloads = Arc::clone(&self.reloads);
+        let path = root.to_owned();
+        self.repo_watcher
+            .watch(root.into(), move || reload(&reloads, path.clone()));
+    }
+
+    /// Takes a fresh read of the folder on screen without leaving the file being read:
+    /// the same file stays selected and its old diff stays up until the new one lands.
+    fn apply_reload(&mut self, repo: RepoDiff) {
+        let selected = self
+            .repo
+            .as_ref()
+            .and_then(|old| old.files.get(self.selected?))
+            .map(|file| file.id.clone());
+        let kept = selected.and_then(|id| repo.files.iter().position(|file| file.id == id));
+        let index = kept.or((!repo.files.is_empty()).then_some(0));
+        self.repo = Some(repo);
+        match index {
+            Some(index) => self.load_patch(index, kept.is_none()),
+            None => {
+                self.generation += 1;
+                self.selected = None;
+                self.patch = None;
             }
         }
     }
@@ -213,13 +246,19 @@ impl State {
     }
 
     fn select(&mut self, index: usize) {
+        self.load_patch(index, true);
+    }
+
+    fn load_patch(&mut self, index: usize, clear: bool) {
         let Some(repo) = &self.repo else { return };
         let Some(file) = repo.files.get(index).cloned() else {
             return;
         };
         let root = repo.repo_path.clone();
         self.selected = Some(index);
-        self.patch = None;
+        if clear {
+            self.patch = None;
+        }
         self.generation += 1;
         let generation = self.generation;
         self.patches.request((root, file), move |(root, file)| {
@@ -276,11 +315,22 @@ impl State {
                     self.selected = None;
                     self.patch = None;
                     let has_changes = !repo.files.is_empty();
+                    self.watch(&repo.repo_path);
                     self.repo = Some(repo);
                     if has_changes {
                         self.select(previous.unwrap_or(0));
                     }
                 }
+                Err(error) => self.error = Some(error),
+            }
+            changed = true;
+        }
+        if let Some((root, result)) = self.reloads.take()
+            && !self.opening
+            && self.repo.as_ref().is_some_and(|repo| repo.repo_path == root)
+        {
+            match result {
+                Ok(repo) => self.apply_reload(repo),
                 Err(error) => self.error = Some(error),
             }
             changed = true;
@@ -293,6 +343,13 @@ impl State {
         }
         changed
     }
+}
+
+fn reload(reloads: &Latest<(String, Result<RepoDiff, String>)>, root: String) {
+    reloads.request(root, |root| {
+        let result = review::load_repo(&root);
+        (root, result)
+    });
 }
 
 fn fixture(state: &mut State) {
@@ -355,6 +412,7 @@ fn main() {
         setup: Some(|state, waker| {
             state.recent_load.set_waker(waker.clone());
             state.repos.set_waker(waker.clone());
+            state.reloads.set_waker(waker.clone());
             state.patches.set_waker(waker);
         }),
         poll: Some(|state, now, tx| {
@@ -435,6 +493,101 @@ mod tests {
         assert!(rt.state.split);
         assert_eq!(rt.state.selected, Some(0));
         assert!(rt.find("diff/src/review/rules.rs/true").is_some());
+    }
+
+    fn poll_until(state: &mut State, done: impl Fn(&State) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            state.poll();
+            if done(state) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn writing_to_the_open_folder_updates_the_review() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            )
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        let mut state = State::new(String::new());
+        state.request(OpenRequest::Folder {
+            project: Project::single(root.to_string_lossy().into_owned()),
+            path: root.to_string_lossy().into_owned(),
+        });
+        assert!(
+            poll_until(&mut state, |s| s
+                .repo
+                .as_ref()
+                .is_some_and(|repo| repo.files.len() == 1)),
+            "open: {:?} {:?}",
+            state.error,
+            state.repo.as_ref().map(|repo| &repo.files)
+        );
+        // Let the watch go live before writing.
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+        assert!(
+            poll_until(&mut state, |s| s
+                .repo
+                .as_ref()
+                .is_some_and(|repo| repo.files.len() == 2)),
+            "the new file should appear without a refresh"
+        );
+        assert_eq!(state.selected, Some(0));
+    }
+
+    #[test]
+    fn a_reload_keeps_the_file_being_read_and_its_diff() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        state.selected = Some(1);
+        let mut repo = state.repo.clone().unwrap();
+        // A new file sorts in ahead of the one being read.
+        let mut added = repo.files[0].clone();
+        added.id = "src/aaa.rs".into();
+        added.path = "src/aaa.rs".into();
+        repo.files.insert(0, added);
+        let generation = state.generation;
+        state.apply_reload(repo);
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(
+            state.repo.as_ref().unwrap().files[2].id,
+            "src/review/mod.rs"
+        );
+        assert!(state.patch.is_some(), "the old diff stays up until the new one lands");
+        assert!(state.generation > generation, "a stale patch reply is discarded");
+
+        let mut clean = state.repo.clone().unwrap();
+        clean.files.clear();
+        state.apply_reload(clean);
+        assert_eq!(state.selected, None);
+        assert!(state.patch.is_none());
     }
 
     #[test]
