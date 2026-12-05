@@ -42,15 +42,12 @@ impl State {
             .collect();
         let Some(reference) = span(&path, &lines, excerpt) else { return };
         // A double-click presses the line before it selects the word: the word replaces it.
-        if let Some(last) = self.references.last()
-            && last.excerpt.is_none()
-            && last.path == reference.path
-            && last.line == reference.line
-            && last.removed == reference.removed
-        {
-            self.references.pop();
+        let pressed_first = self.references.last().is_some_and(|(_, last)| {
+            last.excerpt.is_none() && last.path == reference.path && last.line == reference.line && last.removed == reference.removed
+        });
+        if !(pressed_first && self.replace_last_reference(reference.clone())) {
+            self.compose(reference);
         }
-        self.compose(reference);
     }
 }
 

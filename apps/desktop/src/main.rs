@@ -17,6 +17,7 @@ mod themes;
 mod commit;
 mod accept;
 mod selection;
+mod composer;
 mod update;
 #[allow(dead_code)]
 mod syntax;
@@ -80,8 +81,12 @@ struct State {
     /// Re-reads of the open folder, tagged with the root they read.
     reloads: Arc<Latest<(String, Result<RepoDiff, String>)>>,
     patches: Latest<(u64, Result<Patch, String>)>,
-    /// What the composer's message is about, one chip each; empty keeps it closed.
-    references: Vec<LineReference>,
+    /// The composer is open.
+    composing: bool,
+    /// Every reference put in the draft, by its pill's id; the draft's pills say which are
+    /// still in the message, and where.
+    references: Vec<(String, LineReference)>,
+    next_reference: u64,
     draft: TextEdit,
     /// Claude sessions found for the open project; `None` until the first check lands.
     sessions: Option<Vec<SessionChoice>>,
@@ -187,7 +192,9 @@ impl State {
             repo_watcher: RepoWatcher::new(),
             reloads: Arc::new(Latest::default()),
             patches: Latest::default(),
+            composing: false,
             references: Vec::new(),
+            next_reference: 0,
             draft: TextEdit::new(""),
             sessions: None,
             chosen: None,
@@ -378,34 +385,15 @@ impl State {
         check_agents(&self.session_check, &self.agent_folders);
     }
 
-    /// Adds a chip for `reference`; one that's already there stays where it is.
-    fn compose(&mut self, reference: LineReference) {
-        if !self.references.contains(&reference) {
-            self.references.push(reference);
-            self.sent = None;
-        }
-    }
-
-    /// Takes chip `index` off; the composer closes with the last one.
-    fn remove_reference(&mut self, index: usize) {
-        if index < self.references.len() {
-            self.references.remove(index);
-            self.sent = None;
-        }
-    }
-
-    fn close_composer(&mut self) {
-        self.references.clear();
-        self.sent = None;
-    }
-
     fn send(&mut self) {
         if self.sending {
             return;
         }
-        let Some(repo) = self.repo.as_ref().filter(|_| !self.references.is_empty()) else {
+        let Some(repo) = self.repo.as_ref() else { return };
+        if self.draft.text.trim().is_empty() {
+            self.sent = Some(Err("Write a message, or click a line to refer to it.".into()));
             return;
-        };
+        }
         let Some(target) = self.target() else {
             self.sent = Some(Err(if self.ready_sessions().is_empty() {
                 agents::claude::explain_unreachable(&[])
@@ -421,7 +409,7 @@ impl State {
         let base = (onlydiffs_core::services::paths::normalize(&tie.cwd)
             != onlydiffs_core::services::paths::normalize(&root))
         .then_some(root.as_path());
-        let message = agents::compose_message(&self.references, &self.draft.text, base);
+        let message = agents::compose_message(&self.message_parts(), base);
         self.sending = true;
         self.sent = None;
         self.sends.request((choice, message), |(choice, message)| {
@@ -531,7 +519,7 @@ impl State {
                     if self.active_project.as_deref() != Some(project.id.as_str()) {
                         self.chosen = None;
                     }
-                    self.references.clear();
+                    self.close_composer();
                     self.check_agents();
                     self.active_project = Some(project.id);
                     self.project_name = TextEdit::new("");
@@ -585,9 +573,7 @@ impl State {
                 // Sent: the chips, the draft and the selection go, which closes the composer;
                 // the toolbar says where it went.
                 Ok(to) => {
-                    self.draft = TextEdit::new("");
-                    self.references.clear();
-                    self.sent = None;
+                    self.close_composer();
                     self.clear_selection = true;
                     self.note(Ok(commit::Outcome::Sent(to)));
                 }
@@ -679,6 +665,15 @@ fn claude_session(pid: u32, title: &str, cwd: &str) -> SessionChoice {
     }
 }
 
+/// A Claude session reachable only by typing into its Rex pane: the status shows Rex too.
+fn rex_route_fixture(state: &mut State) {
+    fixture(state);
+    let mut session = claude_session(4242, "review rules", "/Code/review-workbench");
+    session.channel = false;
+    session.rex = Some(agents::rex::Pane { session_id: "session:1".into(), block_id: "block:1".into() });
+    state.sessions = Some(vec![session]);
+}
+
 fn composer_fixture(state: &mut State) {
     fixture(state);
     state.sessions = Some(vec![
@@ -686,25 +681,25 @@ fn composer_fixture(state: &mut State) {
         claude_session(4343, "shared ui", "/Code/shared-ui"),
     ]);
     state.chosen = Some(4242);
-    state.references = vec![
-        LineReference {
-            path: "src/review/rules.rs".into(),
-            line: Some(3),
-            end: None,
-            removed: false,
-            text: "    if change.touches_config() || score > 3 {".into(),
-            excerpt: None,
-        },
-        LineReference {
-            path: "src/review/rules.rs".into(),
-            line: Some(3),
-            end: None,
-            removed: false,
-            text: String::new(),
-            excerpt: Some("touches_config()".into()),
-        },
-    ];
-    state.draft = TextEdit::new("Why 3 rather than 5?");
+    state.draft = TextEdit::new("Replace ");
+    state.compose(LineReference {
+        path: "src/review/rules.rs".into(),
+        line: Some(3),
+        end: None,
+        removed: true,
+        text: "    if score > 5 {".into(),
+        excerpt: Some("score > 5".into()),
+    });
+    state.draft.insert("with ");
+    state.compose(LineReference {
+        path: "src/review/rules.rs".into(),
+        line: Some(3),
+        end: None,
+        removed: false,
+        text: String::new(),
+        excerpt: Some("change.touches_config() || score > 3".into()),
+    });
+    state.draft.insert("— why 3 rather than 5?");
 }
 
 fn split_fixture(state: &mut State) {
@@ -838,6 +833,7 @@ fn main() {
             ("zoomed", zoomed_fixture),
             ("light-theme", light_fixture),
             ("commit", commit_fixture),
+            ("rex-route", rex_route_fixture),
             ("projects", projects_fixture),
         ],
         ..AppSpec::new(
@@ -1067,11 +1063,11 @@ mod tests {
             rt.pointer_up(x + 60.0, y4);
             rt.frame(1.0 / 60.0);
             rt.frame(2.0 / 60.0);
-            let chip = rt.state.references.last().cloned().unwrap_or_else(|| panic!("split={split}: a chip"));
+            let chip = rt.state.held().last().copied().cloned().unwrap_or_else(|| panic!("split={split}: a chip"));
             eprintln!("split={split} {chip:?}");
             assert_eq!((chip.line, chip.end, chip.removed), (Some(3), Some(4), false), "split={split}");
             assert!(chip.excerpt.as_deref().is_some_and(|text| text.contains('\n')), "split={split}");
-            assert_eq!(rt.state.references.len(), 1, "a drag isn't also a click");
+            assert_eq!(rt.state.held().len(), 1, "a drag isn't also a click");
         }
     }
 
@@ -1089,9 +1085,30 @@ mod tests {
         rt.pointer_up(x + 20.0, y);
         rt.frame(1.0 / 60.0);
         rt.frame(2.0 / 60.0);
-        let chip = rt.state.references.last().cloned().expect("a chip");
+        let chip = rt.state.held().last().copied().cloned().expect("a chip");
         assert_eq!((chip.line, chip.end, chip.removed), (Some(3), None, true));
         assert!(chip.excerpt.is_some());
+    }
+
+    /// The status shows the agent's icon, and Rex's beside it only when a message would be
+    /// typed into a Rex pane; with the channel up, the channel takes it even in Rex.
+    #[test]
+    fn the_status_shows_rex_only_when_rex_delivers() {
+        let render = |fixture: fn(&mut State)| {
+            let mut state = State::new(String::new());
+            fixture(&mut state);
+            let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            (rt.find("agent-icon").is_some(), rt.find("rex-icon").is_some())
+        };
+        assert_eq!(render(rex_route_fixture), (true, true));
+        assert_eq!(render(composer_fixture), (true, false));
+        // The channel and a Rex pane both: the channel wins, so no Rex.
+        let both = |state: &mut State| {
+            rex_route_fixture(state);
+            state.sessions.as_mut().unwrap()[0].channel = true;
+        };
+        assert_eq!(render(both), (true, false));
     }
 
     fn poll_until(state: &mut State, done: impl Fn(&State) -> bool) -> bool {
@@ -1180,7 +1197,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        let reference = rt.state.references.last().cloned().expect("a reference");
+        let reference = rt.state.held().last().copied().cloned().expect("a reference");
         assert_eq!(reference.line, Some(3));
         assert!(!reference.removed);
         assert!(rt.find("composer").is_some());
@@ -1189,22 +1206,25 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(2.0 / 60.0);
-        assert_eq!(rt.state.references.len(), 2, "a second click adds a second chip");
-        assert!(rt.state.references[1].removed);
-        assert_eq!(rt.state.references[1].text, "    if score > 5 {");
+        let held = rt.state.held();
+        assert_eq!(held.len(), 2, "a second click adds a second reference, after the first");
+        assert!(!held[0].removed && held[1].removed);
+        assert_eq!(held[1].text, "    if score > 5 {");
+        let pills: Vec<_> = rt.state.draft.pills().map(|(_, id)| id.to_owned()).collect();
+        assert_eq!(pills.len(), 2, "both are pills in the message itself");
 
-        let (x, y) = rt.find("chip-remove/0").expect("each chip has its own ×");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(2.5 / 60.0);
-        assert_eq!(rt.state.references.len(), 1);
-        assert!(rt.state.references[0].removed);
+        // Deleting a pill's text takes the reference out of the message.
+        rt.update(|s, _| {
+            let (range, _) = s.draft.pills().next().unwrap();
+            s.draft.set_caret(range.end);
+            s.draft.key(&rune::KeyEvent { key: rune::Key::Backspace, mods: Default::default() }, None);
+        });
+        assert_eq!(rt.state.held().len(), 1);
+        assert!(rt.state.held()[0].removed);
 
-        let (x, y) = rt.find("chip-remove/0").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        rt.update(|s, _| s.close_composer());
         rt.frame(3.0 / 60.0);
-        assert!(rt.find("composer").is_none(), "the composer closes with its last chip");
+        assert!(rt.find("composer").is_none());
     }
 
     #[test]
@@ -1335,7 +1355,7 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(6.5 / 60.0);
         assert_eq!(rt.state.focused_pane, panes::MAIN);
-        assert!(!rt.state.references.is_empty());
+        assert!(!rt.state.held().is_empty());
         let (x, y) = rt.find(&format!("pane/{id}")).expect("the pane");
         rt.pointer_down(x, y + 60.0);
         rt.pointer_up(x, y + 60.0);
@@ -1368,8 +1388,8 @@ mod tests {
             .map(|choice| choice.tie.pid);
         assert!(state.target().is_some(), "sessions: {:?}", state.sessions);
         println!("route: {}", state.target().unwrap().route());
-        state.references = vec![LineReference::file("README.md")];
-        state.draft = TextEdit::new(
+        state.compose(LineReference::file("README.md"));
+        state.draft.insert(
             "This is a delivery test from the onlydiffs desktop app. Reply only with: received.",
         );
         state.send();
@@ -1377,7 +1397,7 @@ mod tests {
         assert!(poll_until(&mut state, |s| !s.sending));
         println!("{:?} {:?}", state.sent, state.commit_note);
         assert!(matches!(state.commit_note, Some((Ok(commit::Outcome::Sent(_)), _))));
-        assert!(state.draft.text.is_empty() && state.references.is_empty());
+        assert!(state.draft.text.is_empty() && state.held().is_empty());
     }
 
     /// A message that went through clears the chips and the draft, closing the composer, and
@@ -1394,7 +1414,7 @@ mod tests {
             s.sends.request((), |_| Ok("review rules".to_owned()));
         });
         assert!(poll_until(&mut rt.state, |s| !s.sending));
-        assert!(rt.state.references.is_empty() && rt.state.draft.text.is_empty());
+        assert!(rt.state.held().is_empty() && rt.state.draft.text.is_empty() && !rt.state.composing);
         assert!(rt.state.clear_selection, "the window clears the selection next");
         rt.update(|_, _| {});
         rt.frame(1.0 / 60.0);

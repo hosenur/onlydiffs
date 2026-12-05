@@ -355,7 +355,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
             )
             .child(el().w_full().h(1.0).fill(p.border))
             .child(diff(s, Shown::Main(file), p))
-            .children((!s.references.is_empty()).then(|| composer(s, p))),
+            .children(s.composing.then(|| composer(s, p))),
         None => review_panel(p).child(message(
             "Working tree clean",
             "Staged, unstaged, and untracked files appear here when they change.",
@@ -699,7 +699,7 @@ fn shown_patch<'a>(s: &'a State, shown: Shown) -> Option<(&'a Option<Result<Patc
 const BOTTOM_CORNERS: [f32; 4] = [0.0, 0.0, PANEL_RADIUS - 1.0, PANEL_RADIUS - 1.0];
 
 fn diff(s: &State, shown: Shown, p: Palette) -> El {
-    let round_bottom = !matches!(shown, Shown::Main(_)) || s.references.is_empty();
+    let round_bottom = !matches!(shown, Shown::Main(_)) || !s.composing;
     let Some((patch, _, prefix, generation)) = shown_patch(s, shown) else {
         return el();
     };
@@ -753,9 +753,10 @@ fn diff(s: &State, shown: Shown, p: Palette) -> El {
                 let Some((Some(Ok(Patch::Text(patch))), path, _, _)) = shown_patch(s, shown) else {
                     return el();
                 };
+                let held = s.held();
                 let at = Target {
                     path,
-                    current: &s.references,
+                    current: &held,
                     patch,
                 };
                 if split {
@@ -828,7 +829,7 @@ fn fold(hidden: u32, p: Palette) -> El {
 struct Target<'a> {
     path: &'a str,
     /// What the composer holds; lines inside any of it are lit.
-    current: &'a [LineReference],
+    current: &'a [&'a LineReference],
     patch: &'a Text,
 }
 
@@ -967,6 +968,14 @@ fn claude_status(s: &State, p: Palette) -> El {
             "Pick one in the composer.".to_owned(),
         ),
     };
+    // Which agent, and Rex beside it when a message would be typed into its pane: a session
+    // with the onlydiffs channel takes it there, even when it runs in Rex.
+    let shown = s.target().or(claude.first().copied());
+    let agent_icon = shown.map(|choice| match choice.tie.agent {
+        crate::Agent::Claude => icon(&crate::icons::CLAUDE, 14.0).key("agent-icon"),
+        crate::Agent::Codex => icon(&crate::icons::OPENAI, 14.0).color(p.text).key("agent-icon"),
+    });
+    let via_rex = s.target().is_some_and(|target| !target.channel && target.rex.is_some());
     row()
         .key("claude-status")
         .role("status")
@@ -980,6 +989,10 @@ fn claude_status(s: &State, p: Palette) -> El {
                 .radius(3.0)
                 .fill(tone_color(!ready.is_empty(), !claude.is_empty(), p)),
         )
+        .children(agent_icon.map(|agent| agent.a11y_hidden()))
+        .children(via_rex.then(|| {
+            el().key("rex-icon").size(14.0, 14.0).radius(3.0).pixels(&crate::icons::rex()).a11y_hidden()
+        }))
         .child(label_text(label, p.muted))
 }
 
@@ -1042,7 +1055,9 @@ fn composer(s: &State, p: Palette) -> El {
     let input = text_input(&s.draft, type_::LABEL)
         .key("composer-input")
         .label("Message about the referenced code")
-        .placeholder("Ask Claude about this line…", p.muted)
+        .placeholder("Ask Claude… click lines or select code to refer to them here", p.muted)
+        .pill_colors(p.selected, Some(p.accent))
+        .on_escape(|s: &mut State, _| s.close_composer())
         .color(p.text)
         .caret(p.text, p.selection)
         .focus_ring(1.0, 1.0, p.accent)
@@ -1060,9 +1075,6 @@ fn composer(s: &State, p: Palette) -> El {
         Ok(to) => label(format!("Sent to {to}"), p.added).key("sent"),
         Err(error) => label(error.clone(), p.removed).key("send-error").truncate(),
     });
-    let references = row().key("composer-chips").w_full().gap(4.0).wrap().children(
-        s.references.iter().enumerate().map(|(index, reference)| reference_chip(index, reference, p)),
-    );
     col()
         .key("composer")
         .clip_corners(BOTTOM_CORNERS)
@@ -1074,14 +1086,9 @@ fn composer(s: &State, p: Palette) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
         .on_escape(|s: &mut State, _| s.close_composer())
         .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(references.grow(1.0).min_w(0.0))
-                .children(chips),
+            row().w_full().gap(5.0).child(input).child(send),
         )
-        .child(row().w_full().gap(5.0).child(input).child(send))
+        .children(chips.map(|chips| row().w_full().gap(6.0).center_y().child(label("To", p.muted)).child(chips)))
         .children(note)
 }
 
@@ -1649,51 +1656,3 @@ fn accept_button(s: &State, file: &onlydiffs_core::contract::FileChange, p: Pale
     button
 }
 
-/// One reference in the composer: what it points at, and a × that takes just it off.
-fn reference_chip(index: usize, reference: &LineReference, p: Palette) -> El {
-    let name = reference.label();
-    let shown = match &reference.excerpt {
-        Some(excerpt) => {
-            let first = excerpt.lines().next().unwrap_or_default().trim();
-            let short: String = first.chars().take(24).collect();
-            let more = first.chars().count() > 24 || excerpt.lines().count() > 1;
-            format!("{name} “{short}{}”", if more { "…" } else { "" })
-        }
-        None => name.clone(),
-    };
-    row()
-        .key(format!("chip/{index}"))
-        .role("group")
-        .label(shown.clone())
-        .help(reference.excerpt.clone().unwrap_or_else(|| name.clone()))
-        .h(22.0)
-        .pl(7.0)
-        .pr(2.0)
-        .gap(3.0)
-        .center_y()
-        .radius(4.0)
-        .fill(p.surface)
-        .border(1.0, p.border)
-        .child(
-            text(crate::file_icon::for_path(&reference.path))
-                .font(FILE_ICON)
-                .color(p.accent)
-                .w(12.0)
-                .a11y_hidden(),
-        )
-        .child(text(shown).font(SMALL.mono()).color(p.text).max_w(260.0).truncate_middle())
-        .child(
-            el().key(format!("chip-remove/{index}"))
-                .role("button")
-                .label(format!("Remove {name}"))
-                .focusable(true)
-                .press_on_return()
-                .focus_ring(1.0, 1.0, p.accent)
-                .size(18.0, 18.0)
-                .radius(3.0)
-                .center()
-                .hover(p.hover)
-                .child(label("×", p.muted))
-                .on_press(move |s: &mut State| s.remove_reference(index)),
-        )
-}

@@ -1,6 +1,6 @@
 [package]
 name = "onlydiffs"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 publish = false
 autoexamples = false
@@ -29,6 +29,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "proces
 # The updater (src/update.rs): GitHub's release list, the archive, and its minisign signature.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 semver = "1"
+# Decodes the Rex app icon (assets/agents/rex.png) for the agent status.
+png = "0.18"
 minisign-verify = "0.2"
 base64 = "0.22"
 

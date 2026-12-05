@@ -97,47 +97,66 @@ impl LineReference {
     }
 }
 
-/// The text an agent receives, in the same shape the Tauri app sends: the
-/// reference, then what the user wrote. A removed line is quoted, because its
-/// number alone would be read against the current file.
+/// One piece of a composed message: what the user typed, or a reference where they put it.
+#[derive(Clone, Copy, Debug)]
+pub enum Part<'a> {
+    Text(&'a str),
+    Reference(&'a LineReference),
+}
+
+/// The text an agent receives: the message as written, each reference at its place as its
+/// label (`src/app.rs:42`), so "replace this with that" keeps its order. A reference that
+/// needs more than a line number (a selection, quoted exactly; a removed line, whose number
+/// alone would be read against the current file) is marked `[1]`, `[2]`… and spelled out
+/// below the message in the same order.
 ///
-/// `base` is the repository's root, given when the session works somewhere
-/// else, so the path arrives in full.
-///
-/// Several references lead the message together. A selection is quoted exactly, since part
-/// of a line, or a run of lines, is what it points at.
-pub fn compose_message(references: &[LineReference], said: &str, base: Option<&Path>) -> String {
-    let said = said.trim();
-    let labels: Vec<String> = references.iter().map(|reference| reference.label_in(base)).collect();
-    let mut message = labels.join(" ");
-    if !said.is_empty() {
-        if !message.is_empty() {
-            message.push(' ');
+/// `base` is the repository's root, given when the session works somewhere else, so paths
+/// arrive in full.
+pub fn compose_message(parts: &[Part], base: Option<&Path>) -> String {
+    let mut message = String::new();
+    let mut notes = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text(text) => message.push_str(text),
+            Part::Reference(reference) => {
+                let label = reference.label_in(base);
+                message.push_str(&label);
+                if let Some(note) = note(reference, &label) {
+                    notes.push(note);
+                    message.push_str(&format!(" [{}]", notes.len()));
+                }
+            }
         }
-        message.push_str(said);
     }
-    for (reference, label) in references.iter().zip(&labels) {
-        match (&reference.excerpt, reference.removed, reference.line) {
-            (Some(excerpt), removed, Some(_)) => {
-                let quoted: Vec<String> = excerpt.lines().map(|line| format!("    {line}")).collect();
-                message.push_str(&format!(
-                    "\n\nSelected in {label}{}:\n{}",
-                    if removed { ", removed in this change, numbered in the version before" } else { "" },
-                    quoted.join("\n")
-                ));
-            }
-            (None, true, Some(line)) => {
-                let text = reference.text.trim();
-                message.push_str(&format!(
-                    "\n\nThe line was removed in this change. {} is its number in the version before, and it read:\n    {}",
-                    line,
-                    if text.is_empty() { "(an empty line)" } else { text }
-                ));
-            }
-            _ => {}
-        }
+    // One space between words however the pills and typing met.
+    let mut message = message.split(' ').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    for (index, note) in notes.iter().enumerate() {
+        message.push_str(&format!("\n\n[{}] {note}", index + 1));
     }
     message
+}
+
+/// What a reference's label alone can't say.
+fn note(reference: &LineReference, label: &str) -> Option<String> {
+    let line = reference.line?;
+    match (&reference.excerpt, reference.removed) {
+        (Some(excerpt), removed) => {
+            let quoted: Vec<String> = excerpt.lines().map(|line| format!("    {line}")).collect();
+            Some(format!(
+                "{label}{}, selected:\n{}",
+                if removed { ", removed in this change and numbered in the version before" } else { "" },
+                quoted.join("\n")
+            ))
+        }
+        (None, true) => {
+            let text = reference.text.trim();
+            Some(format!(
+                "{label}: removed in this change. {line} is its number in the version before, and it read:\n    {}",
+                if text.is_empty() { "(an empty line)" } else { text }
+            ))
+        }
+        (None, false) => None,
+    }
 }
 
 /// A session in another folder that a window has been tied to: its messages
@@ -420,19 +439,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn several_references_and_a_selection() {
-        let selection = LineReference {
-            line: Some(6),
-            end: Some(7),
-            excerpt: Some("a * b\n    + c".into()),
-            ..reference(false)
-        };
-        assert_eq!(
-            compose_message(&[LineReference::file("README.md"), selection], "why?", None),
-            "README.md src/math.rs:6-7 why?\n\nSelected in src/math.rs:6-7:\n    a * b\n        + c"
-        );
-    }
 
     #[test]
     fn only_sessions_in_a_project_folder_count() {
@@ -445,42 +451,25 @@ mod tests {
         assert!(in_folders(Path::new("/anywhere"), &[]));
     }
 
+    use Part::{Reference as R, Text as T};
+
     #[test]
     fn a_message_leads_with_the_reference() {
         assert_eq!(
-            compose_message(&[reference(false)], "  should this saturate? ", None),
+            compose_message(&[R(&reference(false)), T("  should this saturate? ")], None),
             "src/math.rs:6 should this saturate?"
         );
-    }
-
-    #[test]
-    fn a_bare_reference_is_still_a_message() {
-        assert_eq!(
-            compose_message(&[reference(false)], "", None),
-            "src/math.rs:6"
-        );
+        assert_eq!(compose_message(&[R(&reference(false))], None), "src/math.rs:6");
     }
 
     #[test]
     fn a_session_in_another_folder_gets_the_full_path() {
         assert_eq!(
-            compose_message(&[reference(false)], "why?", Some(Path::new("/Users/me/repo"))),
+            compose_message(&[R(&reference(false)), T(" why?")], Some(Path::new("/Users/me/repo"))),
             "/Users/me/repo/src/math.rs:6 why?"
         );
-    }
-
-    #[test]
-    fn a_whole_file_is_referred_to_by_its_path() {
         assert_eq!(
-            compose_message(&[LineReference::file("src/math.rs")], "review this", None),
-            "src/math.rs review this"
-        );
-        assert_eq!(
-            compose_message(
-                &[LineReference::file("src/math.rs")],
-                "",
-                Some(Path::new("/r"))
-            ),
+            compose_message(&[R(&LineReference::file("src/math.rs"))], Some(Path::new("/r"))),
             "/r/src/math.rs"
         );
     }
@@ -488,8 +477,21 @@ mod tests {
     #[test]
     fn a_removed_line_is_quoted() {
         assert_eq!(
-            compose_message(&[reference(true)], "why?", None),
-            "src/math.rs:6 (removed) why?\n\nThe line was removed in this change. 6 is its number in the version before, and it read:\n    a * b"
+            compose_message(&[R(&reference(true)), T(" why?")], None),
+            "src/math.rs:6 (removed) [1] why?\n\n[1] src/math.rs:6 (removed): removed in this change. 6 is its number in the version before, and it read:\n    a * b"
+        );
+    }
+
+    /// References stay where they were put, so "replace this with that" keeps its order.
+    #[test]
+    fn references_are_inline_and_selections_are_spelled_out_in_order() {
+        let this = LineReference { line: Some(6), end: Some(7), excerpt: Some("a * b\n    + c".into()), ..reference(false) };
+        let that = LineReference { path: "src/ops.rs".into(), line: Some(2), excerpt: Some("mul(a, b)".into()), ..reference(false) };
+        assert_eq!(
+            compose_message(&[T("Replace "), R(&this), T(" with "), R(&that), T(", and look at "), R(&LineReference::file("README.md"))], None),
+            "Replace src/math.rs:6-7 [1] with src/ops.rs:2 [2], and look at README.md\n\n\
+             [1] src/math.rs:6-7, selected:\n    a * b\n        + c\n\n\
+             [2] src/ops.rs:2, selected:\n    mul(a, b)"
         );
     }
 }
