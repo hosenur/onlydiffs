@@ -6,6 +6,7 @@ use rune::{
 };
 
 use crate::State;
+use crate::agents::{LineReference, SessionChoice};
 use crate::engine::{Line, Row, RowKind, SplitRow};
 use crate::projects::folder_name;
 use crate::review::Patch;
@@ -144,6 +145,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .grow(2.0)
                     .truncate_middle(),
             )
+            .child(claude_status(s, p))
             .child(button(
                 "refresh",
                 "Refresh",
@@ -347,7 +349,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     )),
             )
             .child(el().w_full().h(1.0).fill(p.border))
-            .child(diff(s, file, p)),
+            .child(diff(s, file, p))
+            .children(s.reference.as_ref().map(|reference| composer(s, reference, p))),
         None => panel.child(message(
             "Working tree clean",
             "Staged, unstaged, and untracked files appear here when they change.",
@@ -699,14 +702,25 @@ fn diff(s: &State, file: &FileChange, p: Palette) -> El {
                 let Some(Ok(Patch::Text(patch))) = &s.patch else {
                     return el();
                 };
+                let Some(path) = s
+                    .selected
+                    .and_then(|index| s.repo.as_ref()?.files.get(index))
+                    .map(|file| file.path.as_str())
+                else {
+                    return el();
+                };
+                let at = Target {
+                    path,
+                    current: s.reference.as_ref(),
+                };
                 if split {
                     match patch.split.get(i) {
                         Some(SplitRow::Pair { left, right }) => row()
                             .w_full()
                             .h(ROW_HEIGHT)
-                            .child(line(left.as_ref(), true, p).grow(1.0))
+                            .child(line(left.as_ref(), true, at, p).grow(1.0))
                             .child(el().w(1.0).h_full().fill(p.border))
-                            .child(line(right.as_ref(), false, p).grow(1.0)),
+                            .child(line(right.as_ref(), false, at, p).grow(1.0)),
                         Some(SplitRow::Fold { hidden }) => fold(*hidden, p),
                         None => el(),
                     }
@@ -715,7 +729,7 @@ fn diff(s: &State, file: &FileChange, p: Palette) -> El {
                         Some(Row::Line(value)) => row()
                             .w_full()
                             .h(ROW_HEIGHT)
-                            .child(line(Some(value), false, p).grow(1.0)),
+                            .child(line(Some(value), false, at, p).grow(1.0)),
                         Some(Row::Fold { hidden }) => fold(*hidden, p),
                         None => el(),
                     }
@@ -747,10 +761,35 @@ fn fold(hidden: u32, p: Palette) -> El {
         ))
 }
 
-fn line(value: Option<&Line>, left_side: bool, p: Palette) -> El {
+/// The file a diff row belongs to, and the line the composer is open on.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    path: &'a str,
+    current: Option<&'a LineReference>,
+}
+
+/// What clicking `value` refers to: a removed line by its old number, any other by its new one.
+fn reference_for(value: &Line, path: &str) -> Option<LineReference> {
+    let removed = value.kind == RowKind::Removed;
+    let line = if removed {
+        value.old_number
+    } else {
+        value.new_number.or(value.old_number)
+    }?;
+    Some(LineReference {
+        path: path.to_owned(),
+        line: Some(line),
+        removed,
+        text: value.text.clone(),
+    })
+}
+
+fn line(value: Option<&Line>, left_side: bool, at: Target, p: Palette) -> El {
     let Some(value) = value else {
         return el().h(ROW_HEIGHT).min_w(0.0).fill(p.surface);
     };
+    let reference = reference_for(value, at.path);
+    let current = reference.is_some() && reference.as_ref() == at.current;
     let (mark, foreground, background) = match value.kind {
         RowKind::Added => ("+", p.added, p.added_bg),
         RowKind::Removed => ("−", p.removed, p.removed_bg),
@@ -761,13 +800,23 @@ fn line(value: Option<&Line>, left_side: bool, p: Palette) -> El {
     } else {
         value.new_number.or(value.old_number)
     };
-    row()
+    let mut line_row = row()
         .h(ROW_HEIGHT)
         .min_w(0.0)
         .px(6.0)
         .center_y()
         .gap(4.0)
-        .fill(background)
+        .fill(if current { p.selection } else { background });
+    if let Some(reference) = reference {
+        let label = reference.label();
+        line_row = line_row
+            .key(format!("line/{label}/{left_side}"))
+            .role("button")
+            .label(format!("Message Claude about {label}"))
+            .hover(p.selection)
+            .on_press(move |s: &mut State| s.compose(reference.clone()));
+    }
+    line_row
         .child(
             row().w(32.0).justify_end().child(
                 text(number.map(|n| n.to_string()).unwrap_or_default())
@@ -783,4 +832,190 @@ fn line(value: Option<&Line>, left_side: bool, p: Palette) -> El {
                 .grow(1.0)
                 .truncate(),
         )
+}
+
+fn tone_color(ready: bool, any: bool, p: Palette) -> Color {
+    if ready {
+        p.added
+    } else if any {
+        p.accent
+    } else {
+        p.muted
+    }
+}
+
+fn session_name(choice: &SessionChoice) -> String {
+    choice
+        .tie
+        .title
+        .clone()
+        .unwrap_or_else(|| choice.tie.folder())
+}
+
+/// The toolbar's word on Claude: whether a message sent now would land, and where.
+fn claude_status(s: &State, p: Palette) -> El {
+    let claude: Vec<_> = s
+        .sessions
+        .iter()
+        .flatten()
+        .filter(|choice| choice.tie.agent == crate::Agent::Claude)
+        .collect();
+    let ready = s.ready_sessions();
+    let (label, detail) = match (&s.sessions, s.target(), ready.len()) {
+        (None, _, _) => ("Claude · checking…".to_owned(), String::new()),
+        (_, Some(target), _) => (
+            format!("Claude · {}", session_name(target)),
+            format!(
+                "Messages go to pid {} in {}.",
+                target.tie.pid,
+                target.tie.folder()
+            ),
+        ),
+        (_, None, 0) => match claude.first() {
+            Some(choice) => (
+                "Claude · not reachable".to_owned(),
+                format!(
+                    "{}\n\n{}",
+                    choice.unavailable.unwrap_or_default(),
+                    crate::agents::claude::explain_unreachable(&[])
+                ),
+            ),
+            None => (
+                "No Claude session".to_owned(),
+                crate::agents::claude::explain_unreachable(&[]),
+            ),
+        },
+        (_, None, count) => (
+            format!("Claude · {count} sessions"),
+            "Pick one in the composer.".to_owned(),
+        ),
+    };
+    row()
+        .key("claude-status")
+        .role("status")
+        .label(label.clone())
+        .help(detail)
+        .gap(5.0)
+        .px(4.0)
+        .center_y()
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(tone_color(!ready.is_empty(), !claude.is_empty(), p)),
+        )
+        .child(label_text(label, p.muted))
+}
+
+fn label_text(value: String, color: Color) -> El {
+    label(value, color)
+}
+
+fn composer(s: &State, reference: &LineReference, p: Palette) -> El {
+    let ready = s.ready_sessions();
+    let target = s.target();
+    let chips = (ready.len() > 1).then(|| {
+        row().gap(3.0).children(ready.iter().map(|choice| {
+            let pid = choice.tie.pid;
+            let picked = target.is_some_and(|target| target.tie.pid == pid);
+            el().key(format!("session/{pid}"))
+                .role("radio")
+                .checked(picked)
+                .help(format!("pid {} in {}", pid, choice.tie.folder()))
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.0, 1.0, p.accent)
+                .h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .center()
+                .fill(if picked { p.selected } else { p.surface })
+                .border(1.0, if picked { p.accent } else { p.border })
+                .hover(p.hover)
+                .child(label(
+                    session_name(choice),
+                    if picked { p.accent } else { p.muted },
+                ))
+                .on_press(move |s: &mut State| s.chosen = Some(pid))
+        }))
+    });
+    let can_send = target.is_some() && !s.sending;
+    let send = el()
+        .key("send")
+        .role("button")
+        .label("Send to Claude")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(10.0)
+        .radius(4.0)
+        .center()
+        .fill(if can_send { p.accent } else { p.selected })
+        .hover(if can_send { p.accent_hover } else { p.selected })
+        .child(label(
+            if s.sending { "Sending…" } else { "Send" },
+            if can_send { p.on_accent } else { p.muted },
+        ))
+        .on_press(State::send);
+    let input = text_input(&s.draft, type_::LABEL)
+        .key("composer-input")
+        .label(format!("Message about {}", reference.label()))
+        .placeholder("Ask Claude about this line…", p.muted)
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .focus_ring(1.0, 1.0, p.accent)
+        .autofocus()
+        .grow(1.0)
+        .min_w(0.0)
+        .max_h(96.0)
+        .px(7.0)
+        .py(4.0)
+        .radius(4.0)
+        .fill(p.input)
+        .on_edit(|s: &mut State| &mut s.draft)
+        .on_submit(|s: &mut State, _| s.send());
+    let note = s.sent.as_ref().map(|result| match result {
+        Ok(to) => label(format!("Sent to {to}"), p.added).key("sent"),
+        Err(error) => label(error.clone(), p.removed).key("send-error").truncate(),
+    });
+    let close = el()
+        .key("close-composer")
+        .role("button")
+        .label("Close the composer")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .hover(p.hover)
+        .child(label("×".to_owned(), p.muted))
+        .on_press(State::close_composer);
+    col()
+        .key("composer")
+        .w_full()
+        .px(7.0)
+        .py(6.0)
+        .gap(5.0)
+        .fill(p.base)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .on_escape(|s: &mut State, _| s.close_composer())
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(reference.label())
+                        .font(SMALL.mono())
+                        .color(p.accent)
+                        .min_w(0.0)
+                        .truncate_middle(),
+                )
+                .child(el().grow(1.0))
+                .children(chips)
+                .child(close),
+        )
+        .child(row().w_full().gap(5.0).child(input).child(send))
+        .children(note)
 }

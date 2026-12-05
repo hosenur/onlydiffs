@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+mod agents;
 mod ascii_wake;
 mod cli;
 #[allow(dead_code)]
@@ -10,7 +12,14 @@ mod projects;
 mod review;
 mod view;
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+pub use agents::{Agent, LineReference, SessionChoice};
 
 use onlydiffs_core::contract::{ChangeStatus, FileChange, RepoDiff};
 use onlydiffs_core::services::watcher::RepoWatcher;
@@ -48,7 +57,24 @@ struct State {
     /// Re-reads of the open folder, tagged with the root they read.
     reloads: Arc<Latest<(String, Result<RepoDiff, String>)>>,
     patches: Latest<(u64, Result<Patch, String>)>,
+    /// The line the composer is about; `None` keeps it closed.
+    reference: Option<LineReference>,
+    draft: TextEdit,
+    /// Claude sessions found for the open project; `None` until the first check lands.
+    sessions: Option<Vec<SessionChoice>>,
+    /// The session picked when more than one could take the message, by pid.
+    chosen: Option<u32>,
+    /// The open project's folders, read by the background session check.
+    agent_folders: Arc<Mutex<Vec<PathBuf>>>,
+    session_check: Arc<Latest<Vec<SessionChoice>>>,
+    sending: bool,
+    sends: Latest<Result<String, String>>,
+    /// What the last send did, shown under the composer.
+    sent: Option<Result<String, String>>,
 }
+
+/// How often to look for Claude sessions again, as GPUI's footer did.
+const AGENT_POLL: Duration = Duration::from_secs(4);
 
 enum OpenRequest {
     Quick(String),
@@ -115,6 +141,15 @@ impl State {
             repo_watcher: RepoWatcher::new(),
             reloads: Arc::new(Latest::default()),
             patches: Latest::default(),
+            reference: None,
+            draft: TextEdit::new(""),
+            sessions: None,
+            chosen: None,
+            agent_folders: Arc::new(Mutex::new(Vec::new())),
+            session_check: Arc::new(Latest::default()),
+            sending: false,
+            sends: Latest::default(),
+            sent: None,
         }
     }
 
@@ -209,6 +244,70 @@ impl State {
         }
     }
 
+    /// Claude sessions that would take a message now.
+    fn ready_sessions(&self) -> Vec<&SessionChoice> {
+        self.sessions
+            .iter()
+            .flatten()
+            .filter(|choice| choice.tie.agent == Agent::Claude && choice.unavailable.is_none())
+            .collect()
+    }
+
+    /// Where a message would go: the picked session, or the only one there is.
+    fn target(&self) -> Option<&SessionChoice> {
+        let ready = self.ready_sessions();
+        ready
+            .iter()
+            .find(|choice| Some(choice.tie.pid) == self.chosen)
+            .or_else(|| (ready.len() == 1).then(|| &ready[0]))
+            .copied()
+    }
+
+    fn check_agents(&self) {
+        check_agents(&self.session_check, &self.agent_folders);
+    }
+
+    fn compose(&mut self, reference: LineReference) {
+        if self.reference.as_ref() != Some(&reference) {
+            self.reference = Some(reference);
+            self.sent = None;
+        }
+    }
+
+    fn close_composer(&mut self) {
+        self.reference = None;
+        self.sent = None;
+    }
+
+    fn send(&mut self) {
+        if self.sending {
+            return;
+        }
+        let (Some(reference), Some(repo)) = (&self.reference, &self.repo) else {
+            return;
+        };
+        let Some(target) = self.target() else {
+            self.sent = Some(Err(if self.ready_sessions().is_empty() {
+                agents::claude::explain_unreachable(&[])
+            } else {
+                "Choose a Claude session first.".into()
+            }));
+            return;
+        };
+        let tie = target.tie.clone();
+        let root = PathBuf::from(&repo.repo_path);
+        // A session working anywhere but this folder reads the path in full.
+        let base = (onlydiffs_core::services::paths::normalize(&tie.cwd)
+            != onlydiffs_core::services::paths::normalize(&root))
+        .then_some(root.as_path());
+        let message = agents::compose_message(reference, &self.draft.text, base);
+        self.sending = true;
+        self.sent = None;
+        self.sends.request((tie, message), |(tie, message)| {
+            review::runtime().block_on(agents::deliver_to(&tie, &message))
+        });
+    }
+
     /// Starts following `root`; re-watching the folder already followed is free.
     fn watch(&self, root: &str) {
         let reloads = Arc::clone(&self.reloads);
@@ -300,6 +399,14 @@ impl State {
                     }
                     self.last_folder
                         .insert(project.id.clone(), repo.repo_path.clone());
+                    if let Ok(mut folders) = self.agent_folders.lock() {
+                        *folders = project.folders.iter().map(PathBuf::from).collect();
+                    }
+                    if self.active_project.as_deref() != Some(project.id.as_str()) {
+                        self.chosen = None;
+                    }
+                    self.reference = None;
+                    self.check_agents();
                     self.active_project = Some(project.id);
                     self.project_name = TextEdit::new("");
                     self.home = false;
@@ -334,6 +441,25 @@ impl State {
             }
             changed = true;
         }
+        if let Some(sessions) = self.session_check.take() {
+            if self.chosen.is_some_and(|pid| {
+                !sessions
+                    .iter()
+                    .any(|choice| choice.tie.pid == pid && choice.unavailable.is_none())
+            }) {
+                self.chosen = None;
+            }
+            self.sessions = Some(sessions);
+            changed = true;
+        }
+        if let Some(result) = self.sends.take() {
+            self.sending = false;
+            if result.is_ok() {
+                self.draft = TextEdit::new("");
+            }
+            self.sent = Some(result);
+            changed = true;
+        }
         if let Some((generation, patch)) = self.patches.take()
             && generation == self.generation
         {
@@ -341,6 +467,15 @@ impl State {
             changed = true;
         }
         changed
+    }
+}
+
+fn check_agents(check: &Latest<Vec<SessionChoice>>, folders: &Mutex<Vec<PathBuf>>) {
+    let folders = folders.lock().map(|folders| folders.clone()).unwrap_or_default();
+    if !folders.is_empty() {
+        check.request(folders, |folders| {
+            review::runtime().block_on(agents::session_choices(&folders))
+        });
     }
 }
 
@@ -387,6 +522,34 @@ fn fixture(state: &mut State) {
     ))));
 }
 
+fn claude_session(pid: u32, title: &str, cwd: &str) -> SessionChoice {
+    SessionChoice {
+        tie: agents::Tie {
+            agent: Agent::Claude,
+            pid,
+            cwd: cwd.into(),
+            title: Some(title.into()),
+        },
+        unavailable: None,
+    }
+}
+
+fn composer_fixture(state: &mut State) {
+    fixture(state);
+    state.sessions = Some(vec![
+        claude_session(4242, "review rules", "/Code/review-workbench"),
+        claude_session(4343, "shared ui", "/Code/shared-ui"),
+    ]);
+    state.chosen = Some(4242);
+    state.reference = Some(LineReference {
+        path: "src/review/rules.rs".into(),
+        line: Some(3),
+        removed: false,
+        text: "    if change.touches_config() || score > 3 {".into(),
+    });
+    state.draft = TextEdit::new("Why 3 rather than 5?");
+}
+
 fn projects_fixture(state: &mut State) {
     let mut workbench = Project::single("/Code/review-workbench".into());
     workbench.folders.push("/Code/shared-ui".into());
@@ -412,6 +575,8 @@ fn main() {
             state.recent_load.set_waker(waker.clone());
             state.repos.set_waker(waker.clone());
             state.reloads.set_waker(waker.clone());
+            state.session_check.set_waker(waker.clone());
+            state.sends.set_waker(waker.clone());
             state.patches.set_waker(waker);
         }),
         poll: Some(|state, now, tx| {
@@ -419,7 +584,11 @@ fn main() {
             let wake_changed = state.home && state.wake.tick(now, tx);
             repo_changed || wake_changed
         }),
-        scenes: &[("review", fixture), ("projects", projects_fixture)],
+        scenes: &[
+            ("review", fixture),
+            ("composer", composer_fixture),
+            ("projects", projects_fixture),
+        ],
         ..AppSpec::new(
             "onlydiffs",
             WINDOW_SIZE,
@@ -444,6 +613,14 @@ fn main() {
                     }
                     state.recent_load.request(store, |store| store.try_list());
                 }
+                let check = Arc::clone(&state.session_check);
+                let folders = Arc::clone(&state.agent_folders);
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(AGENT_POLL);
+                        check_agents(&check, &folders);
+                    }
+                });
                 if !state.path.text.is_empty() && state.repo.is_none() {
                     state.open();
                 }
@@ -559,6 +736,94 @@ mod tests {
             "the new file should appear without a refresh"
         );
         assert_eq!(state.selected, Some(0));
+    }
+
+    #[test]
+    fn clicking_a_diff_line_opens_the_composer_on_it() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            view::view,
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("composer").is_none());
+        let (x, y) = rt.find("line/src/review/rules.rs:3/false").expect("added line 3");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        let reference = rt.state.reference.clone().expect("a reference");
+        assert_eq!(reference.line, Some(3));
+        assert!(!reference.removed);
+        assert!(rt.find("composer").is_some());
+
+        let (x, y) = rt.find("line/src/review/rules.rs:3 (removed)/false").expect("removed line 3");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.reference.as_ref().unwrap().removed);
+        assert_eq!(rt.state.reference.as_ref().unwrap().text, "    if score > 5 {");
+
+        let (x, y) = rt.find("close-composer").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("composer").is_none());
+    }
+
+    /// Sends a real message to a Claude session started with the onlydiffs channel in
+    /// `ONLYDIFFS_LIVE_REPO`: `cargo test -- --ignored live_claude_send`.
+    #[test]
+    #[ignore]
+    fn live_claude_send() {
+        let root = std::env::var("ONLYDIFFS_LIVE_REPO").expect("ONLYDIFFS_LIVE_REPO");
+        let mut state = State::new(String::new());
+        state.request(OpenRequest::Folder {
+            project: Project::single(root.clone()),
+            path: root.clone(),
+        });
+        assert!(poll_until(&mut state, |s| s.repo.is_some() && s.sessions.is_some()));
+        assert!(state.target().is_some(), "sessions: {:?}", state.sessions);
+        state.reference = Some(LineReference::file("README.md"));
+        state.draft = TextEdit::new(
+            "This is a delivery test from the onlydiffs desktop app. Reply only with: received.",
+        );
+        state.send();
+        assert!(state.sending);
+        assert!(poll_until(&mut state, |s| s.sent.is_some()));
+        println!("{:?}", state.sent);
+        assert!(matches!(state.sent, Some(Ok(_))));
+        assert!(state.draft.text.is_empty());
+    }
+
+    #[test]
+    fn with_several_sessions_nothing_is_sent_until_one_is_picked() {
+        let mut state = State::new(String::new());
+        composer_fixture(&mut state);
+        state.chosen = None;
+        assert!(state.target().is_none());
+        state.send();
+        assert!(!state.sending);
+        assert_eq!(
+            state.sent,
+            Some(Err("Choose a Claude session first.".into()))
+        );
+        state.chosen = Some(4343);
+        assert_eq!(state.target().unwrap().tie.pid, 4343);
+
+        // One session needs no choice; an unreachable one is never a target.
+        let mut only = claude_session(7, "solo", "/Code/review-workbench");
+        state.sessions = Some(vec![only.clone()]);
+        state.chosen = None;
+        assert_eq!(state.target().unwrap().tie.pid, 7);
+        only.unavailable = Some("no channel");
+        state.sessions = Some(vec![only]);
+        assert!(state.target().is_none());
     }
 
     #[test]

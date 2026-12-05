@@ -14,12 +14,33 @@ onlydiffs projects add-folder PROJECT FOLDER
 onlydiffs projects remove-folder PROJECT FOLDER
 onlydiffs projects rename PROJECT NEW_NAME
 onlydiffs projects remove PROJECT
+onlydiffs sessions [FOLDER ...]
 
-PROJECT is a project ID or an unambiguous name. Removing a project or folder never touches the folders on disk.";
+PROJECT is a project ID or an unambiguous name. Removing a project or folder never touches the folders on disk.
+`sessions` lists the Claude Code sessions the app can message, those in FOLDERs first.";
 
 pub fn run(args: Vec<String>) -> Option<i32> {
     if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
         println!("{}", env!("CARGO_PKG_VERSION"));
+        return Some(0);
+    }
+    if args.first().map(String::as_str) == Some("sessions") {
+        let folders: Vec<_> = args[1..].iter().map(std::path::PathBuf::from).collect();
+        let choices = review::runtime().block_on(crate::agents::session_choices(&folders));
+        let list: Vec<Value> = choices
+            .into_iter()
+            .filter(|choice| choice.tie.agent == crate::Agent::Claude)
+            .map(|choice| {
+                json!({
+                    "pid": choice.tie.pid,
+                    "cwd": choice.tie.cwd,
+                    "name": choice.tie.title,
+                    "reachable": choice.unavailable.is_none(),
+                    "unavailable": choice.unavailable,
+                })
+            })
+            .collect();
+        println!("{}", Value::Array(list));
         return Some(0);
     }
     if args.first().map(String::as_str) != Some("projects") {
