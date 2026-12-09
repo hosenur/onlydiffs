@@ -13,6 +13,7 @@ use rune::{PopupItem, PopupMenu, TextEdit, Tx};
 
 use crate::agents::{self, SessionChoice};
 use crate::State;
+use crate::review::Place;
 
 /// How long the toolbar keeps the outcome up.
 const NOTE_FOR: Duration = Duration::from_secs(8);
@@ -79,7 +80,7 @@ impl State {
             Some("myself") => s.open_commit_dialog(None),
             Some(pid) => {
                 if let Some(choice) = ready.iter().find(|choice| choice.tie.pid.to_string() == pid) {
-                    s.chosen = Some(choice.tie.pid);
+                    s.choose(crate::agents::Pick::of(choice));
                     s.ask_to_commit(choice.clone());
                 }
             }
@@ -108,7 +109,7 @@ impl State {
 
     /// The dialog's Commit: everything, with the message typed.
     pub fn commit_with_message(&mut self) {
-        let (Some(dialog), Some(repo)) = (&mut self.commit_dialog, &self.repo) else { return };
+        let (Some(dialog), Some(_)) = (&mut self.commit_dialog, &self.repo) else { return };
         if self.committing {
             return;
         }
@@ -118,9 +119,10 @@ impl State {
             return;
         }
         dialog.error = None;
+        let Some(place) = self.place() else { return };
         self.committing = true;
-        self.commit_jobs.request((repo.repo_path.clone(), message), |(root, message)| {
-            Done::Committed(commit_all(Path::new(&root), &message))
+        self.commit_jobs.request((place, message), |(place, message)| {
+            Done::Committed(commit_on(&place, &message))
         });
     }
 
@@ -164,6 +166,20 @@ impl State {
             });
         }
     }
+}
+
+/// Commits everything where the repository is: here with `commit_all`, on a host by
+/// asking its agent, which does the same there.
+fn commit_on(place: &Place, message: &str) -> Result<Outcome, String> {
+    if place.host.is_none() {
+        return commit_all(Path::new(&place.root), message);
+    }
+    let head = crate::review::runtime()
+        .block_on(async { place.repository().await?.commit_all(message).await })
+        .map_err(|error| format!("Couldn't commit: {}", error.message()))?;
+    // `abc1234 Subject`, as `git log -1 --pretty='%h %s'` prints it.
+    let (hash, subject) = head.split_once(' ').unwrap_or((head.as_str(), ""));
+    Ok(Outcome::Committed { hash: hash.to_owned(), subject: subject.to_owned() })
 }
 
 /// `git add -A`, then `git commit` with `message`.

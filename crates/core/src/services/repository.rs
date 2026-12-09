@@ -166,8 +166,8 @@ impl Repository {
         &self.root
     }
 
-    /// How the root is written for display and for the recents list. Not
-    /// `Path::display`: a remote root has to carry its host to be meaningful.
+    /// How the root is written on screen. Not `Path::display`: a remote root has
+    /// to carry its host to be meaningful. Never a path to hand back to git.
     pub fn display_path(&self) -> String {
         match &self.host {
             Host::Local => self.root_string(),
@@ -200,13 +200,11 @@ impl Repository {
         match &self.host {
             Host::Local => diff::get_diff(self).await,
             Host::Remote { .. } => {
+                // `repo_path` stays the root as the host writes it: callers pair it
+                // with the host to reach the repository again, so it can't carry
+                // the host itself. `display_path` is for showing it.
                 match self.call(Request::Diff { root: self.root_string() }).await? {
-                    Response::Diff(mut value) => {
-                        // The agent knows only its own path; the label belongs
-                        // to the side that has one.
-                        value.repo_path = self.display_path();
-                        Ok(value)
-                    }
+                    Response::Diff(value) => Ok(value),
                     other => Err(unexpected(other)),
                 }
             }

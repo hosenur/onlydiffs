@@ -338,7 +338,7 @@ pub async fn get_diff(repo: &Repository) -> Result<RepoDiff, AppError> {
     files.sort_by(|a, b| a.path.cmp(&b.path).then(b.staged.cmp(&a.staged)));
 
     Ok(RepoDiff {
-        repo_path: repo.display_path(),
+        repo_path: repo.root().to_string_lossy().into_owned(),
         branch: branch.trim().to_owned(),
         head: head.trim().to_owned(),
         files,

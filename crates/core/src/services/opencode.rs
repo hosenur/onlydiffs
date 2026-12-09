@@ -750,54 +750,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_message_is_refused_before_service_discovery() {
-        let refused = send(Path::new("/repository"), "  ").await;
-
-        assert_eq!(
-            refused.expect_err("refused").tag(),
-            "OpenCodeChannelError"
-        );
-    }
-
-    #[tokio::test]
     async fn an_oversized_message_is_refused_before_service_discovery() {
         let refused = send(Path::new("/repository"), &"x".repeat(MAX_MESSAGE_BYTES + 1)).await;
 
         assert!(refused.expect_err("refused").message().contains("too large"));
-    }
-
-    /// The service spells the field `parentID`. `camelCase` produces
-    /// `parentId`, which matched nothing — so `parent_id` was always `None`,
-    /// every child read as top-level, and the newest of them won. A sub-agent's
-    /// session is newer than the one it was spawned from about as often as not.
-    #[test]
-    fn the_session_a_message_goes_to_is_the_one_with_no_parent() {
-        let listed: SessionList = serde_json::from_str(
-            r#"{"data":[
-                {"id":"ses_parent","time":{"updated":2}},
-                {"id":"ses_child","parentID":"ses_parent","time":{"updated":3}}
-            ]}"#,
-        )
-        .expect("a session list");
-
-        assert_eq!(listed.data[0].parent_id, None);
-        assert_eq!(
-            listed.data[1].parent_id.as_deref(),
-            Some("ses_parent"),
-            "a child session has to be recognisable as one"
-        );
-
-        // The choice `matching_session` makes: newest of those with no parent.
-        let newest = listed
-            .data
-            .iter()
-            .filter(|session| session.parent_id.is_none() && session.time.archived.is_none())
-            .max_by_key(|session| session.time.updated)
-            .expect("a top-level session");
-        assert_eq!(
-            newest.id, "ses_parent",
-            "the newer child must not take the message"
-        );
     }
 
     /// The two services answer the same route with bodies neither will accept

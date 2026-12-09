@@ -18,7 +18,7 @@ impl State {
                 Some(pane) => (pane.path.clone(), pane.patch.as_ref()),
                 None => return,
             },
-            None => match self.selected.and_then(|index| self.repo.as_ref()?.files.get(index)) {
+            None => match self.main_file() {
                 Some(file) => (file.path.clone(), self.patch.as_ref()),
                 None => return,
             },

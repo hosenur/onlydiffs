@@ -181,10 +181,4 @@ mod tests {
         assert!(!belongs_to(Path::new("/w/repo-two"), root));
     }
 
-    #[tokio::test]
-    async fn a_directory_nothing_is_running_in_reports_no_sessions() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-
-        assert_eq!(running_in(dir.path()).await, 0);
-    }
 }

@@ -159,4 +159,17 @@ mod tests {
         assert!(has(&p, "number", "type.builtin"), "{p:?}");
         assert!(has(&p, "parse", "function"), "{p:?}");
     }
+
+    #[test]
+    fn kotlin_gets_its_parts_coloured() {
+        let p = pieces("Main.kt", r#"fun greet(name: String) = println("hi $name") // done"#, 0);
+        assert!(has(&p, "fun", "keyword"), "{p:?}");
+        assert!(has(&p, "greet", "function"), "{p:?}");
+        assert!(has(&p, "String", "type"), "{p:?}");
+        assert!(p.iter().any(|(_, k)| *k == "string"), "{p:?}");
+        assert!(has(&p, "// done", "comment"), "{p:?}");
+        let p = pieces("Main.kt", "if (x > 1.5) return", 0);
+        assert!(has(&p, "if", "keyword"), "{p:?}");
+        assert!(has(&p, "1.5", "number"), "{p:?}");
+    }
 }

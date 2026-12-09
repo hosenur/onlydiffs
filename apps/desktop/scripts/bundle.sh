@@ -5,6 +5,10 @@
 #   target/release/bundle/onlydiffs.app
 #   target/release/bundle/onlydiffs-<arch>.app.tar.gz
 #
+# The agents in agents/ (scripts/build-agents.sh) go in Contents/Resources/agents,
+# for the app to upload to SSH hosts. ONLYDIFFS_REQUIRE_AGENTS=1 refuses to bundle
+# without all four, as a release must not ship a host platform nobody can reach.
+#
 # With TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) set, it also writes the
 # archive's `.sig`, using the Tauri CLI as a standalone signer. Without a `.sig`
 # no installed copy will take the update.
@@ -26,6 +30,20 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/onlydiffs "$app/Contents/MacOS/onlydiffs"
 cp assets/icon.icns "$app/Contents/Resources/icon.icns"
+
+triples="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin"
+mkdir -p "$app/Contents/Resources/agents"
+for triple in $triples; do
+  agent="agents/onlydiffs-agent-$triple"
+  if [ -x "$agent" ]; then
+    cp "$agent" "$app/Contents/Resources/agents/"
+  elif [ -n "${ONLYDIFFS_REQUIRE_AGENTS:-}" ]; then
+    echo "no agent for $triple: run scripts/build-agents.sh first" >&2
+    exit 1
+  else
+    echo "warning: no agent for $triple; SSH hosts on it won't connect" >&2
+  fi
+done
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

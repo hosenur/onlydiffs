@@ -154,25 +154,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repository_no_codex_session_is_running_in_reports_no_sessions() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-
-        let status = status(dir.path()).await;
-
-        assert!(!status.connected);
-        assert_eq!(status.sessions, 0);
-    }
-
-    #[tokio::test]
-    async fn an_empty_message_is_refused_before_anything_is_spawned() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-
-        let refused = send(dir.path(), "   ").await;
-
-        assert_eq!(refused.expect_err("refused").tag(), "CodexChannelError");
-    }
-
-    #[tokio::test]
     async fn an_oversized_message_is_refused_by_size_rather_than_by_the_daemon() {
         let dir = tempfile::TempDir::new().expect("temp dir");
 

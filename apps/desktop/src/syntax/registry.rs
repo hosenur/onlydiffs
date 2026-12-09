@@ -39,6 +39,7 @@ const PYTHON: FileMatcher = matcher!(&["py", "pyi"], shebangs: &["python", "pyth
 const JSON: FileMatcher =
     matcher!(&["json", "jsonc"], names: &["package-lock.json", ".prettierrc", ".babelrc"]);
 const GO: FileMatcher = matcher!(&["go"]);
+const KOTLIN: FileMatcher = matcher!(&["kt", "kts"]);
 
 impl LanguageRegistry {
     /// The languages compiled into this build.
@@ -86,6 +87,9 @@ impl LanguageRegistry {
                 }),
                 entry(GO, || {
                     Language::new("Go", tree_sitter_go::LANGUAGE, &[tree_sitter_go::HIGHLIGHTS_QUERY])
+                }),
+                entry(KOTLIN, || {
+                    Language::new("Kotlin", tree_sitter_kotlin::LANGUAGE, &[tree_sitter_kotlin::HIGHLIGHTS_QUERY])
                 }),
             ],
         }
@@ -162,7 +166,7 @@ mod tests {
     #[test]
     fn every_bundled_query_compiles() {
         let names = LanguageRegistry::bundled().names().unwrap();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
     }
 
     #[test]
@@ -173,6 +177,8 @@ mod tests {
         assert_eq!(name_for("package-lock.json", ""), Some("JSON"));
         assert_eq!(name_for("bin/run", "#!/usr/bin/env python3"), Some("Python"));
         assert_eq!(name_for("bin/run", "#!/usr/bin/env -S node --flag"), Some("JavaScript"));
+        assert_eq!(name_for("app/src/main/kotlin/Main.kt", ""), Some("Kotlin"));
+        assert_eq!(name_for("build.gradle.kts", ""), Some("Kotlin"));
         assert_eq!(name_for("README", ""), None);
     }
 }

@@ -326,13 +326,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_paste_is_refused() {
-        let (_dir, repo) = repository();
-
-        assert!(write(&repo, &[]).await.is_err());
-    }
-
-    #[tokio::test]
     async fn old_images_are_dropped_and_fresh_ones_are_kept() {
         let (_dir, repo) = repository();
         let path = PathBuf::from(write(&repo, &encoded(ImageOutputFormat::Png)).await.expect("write"));

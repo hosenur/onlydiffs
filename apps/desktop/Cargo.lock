@@ -2779,6 +2779,7 @@ dependencies = [
  "tree-sitter-go",
  "tree-sitter-javascript",
  "tree-sitter-json",
+ "tree-sitter-kotlin",
  "tree-sitter-language",
  "tree-sitter-python",
  "tree-sitter-rust",
@@ -4861,6 +4862,15 @@ name = "tree-sitter-json"
 version = "0.24.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d727acca406c0020cffc6cf35516764f36c8e3dc4408e5ebe2cb35a947ec471"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-kotlin"
+version = "0.4.0"
+source = "git+https://github.com/fwcd/tree-sitter-kotlin?rev=d6af96d2e23ef0a8ff5ab512864378cf08fba311#d6af96d2e23ef0a8ff5ab512864378cf08fba311"
 dependencies = [
  "cc",
  "tree-sitter-language",

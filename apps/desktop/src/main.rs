@@ -2,22 +2,28 @@
 
 #[allow(dead_code)]
 mod agents;
-mod ascii_wake;
 mod cli;
 #[allow(dead_code)]
 mod engine;
 mod file_icon;
+mod file_icons_table;
 mod icons;
 mod palette;
 mod panes;
 mod projects;
 mod review;
+mod new_project;
+mod orb;
+mod skip;
+mod remote;
 mod settings;
+mod ssh;
 mod themes;
 mod commit;
 mod accept;
 mod selection;
 mod composer;
+mod files;
 mod update;
 #[allow(dead_code)]
 mod syntax;
@@ -35,14 +41,15 @@ pub use agents::{Agent, LineReference, SessionChoice};
 use onlydiffs_core::contract::{ChangeStatus, FileChange, RepoDiff};
 use onlydiffs_core::services::watcher::RepoWatcher;
 use projects::{Project, Projects};
-use review::Patch;
+use review::{Patch, Place};
+use ssh::host_key::UnknownHostKey;
 use rune::{App, AppSpec, ColorScheme, Latest, TextEdit, Titlebar};
 
 const WINDOW_SIZE: (f32, f32) = (960.0, 600.0);
-const MONO_FAMILY: &str = "GeistMono Nerd Font Mono";
+const MONO_FAMILY: &str = "Geist Mono";
 const MONO_FONTS: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/nerd/GeistMonoNerdFontMono-Regular.otf"),
-    include_bytes!("../assets/fonts/nerd/GeistMonoNerdFontMono-Medium.otf"),
+    include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/GeistMono-Medium.ttf"),
 ];
 
 struct State {
@@ -51,9 +58,27 @@ struct State {
     home: bool,
     projects: Vec<Project>,
     active_project: Option<String>,
-    last_folder: HashMap<String, String>,
-    wake: ascii_wake::Wake,
+    last_folder: HashMap<String, Place>,
     repo: Option<RepoDiff>,
+    /// The SSH host the open repository is on; `None` for this machine.
+    host: Option<String>,
+    /// The project picker's "on an SSH host" fields: the host (an alias, or the `ssh`
+    /// command used to reach it) and a path there.
+    remote_host: TextEdit,
+    remote_path: TextEdit,
+    /// What ssh is asking while it dials a host, and the answer being typed.
+    ssh_prompt: Option<ssh::PromptView>,
+    ssh_answer: TextEdit,
+    /// The New Remote Host dialog, while it's open.
+    add_host: Option<remote::AddHost>,
+    /// The New Project dialog, while it's open.
+    new_project: Option<new_project::NewProject>,
+    /// A host whose key isn't known yet, waiting for the user to trust it.
+    host_key: Option<HostKeyAsk>,
+    /// The host repository being watched; its host stops watching when this changes.
+    remote_watch: Option<Place>,
+    /// The hosts registry's revision as of the last poll.
+    hosts_seen: u64,
     selected: Option<usize>,
     patch: Option<Result<Patch, String>>,
     opening: bool,
@@ -75,12 +100,37 @@ struct State {
     generation: u64,
     recent_load: Arc<Latest<std::io::Result<Vec<Project>>>>,
     project_watch: Option<notify::RecommendedWatcher>,
-    repos: Latest<Result<(Project, RepoDiff), String>>,
+    repos: Latest<Result<(Project, Place, RepoDiff), Failure>>,
     /// Follows the open folder; a settled burst of writes reads it again.
     repo_watcher: RepoWatcher,
-    /// Re-reads of the open folder, tagged with the root they read.
-    reloads: Arc<Latest<(String, Result<RepoDiff, String>)>>,
+    /// Re-reads of the open folder, tagged with where they read.
+    reloads: Arc<Latest<(Place, Result<RepoDiff, String>)>>,
     patches: Latest<(u64, Result<Patch, String>)>,
+    /// Every file in the open folder, and the sidebar's tree of them.
+    all_files: Vec<String>,
+    tree: files::Files,
+    listing: Latest<(Place, Result<Vec<String>, String>)>,
+    /// The open folder's changed files whose verdict is to skip them, with why.
+    skips: skip::Skips,
+    /// Every verdict so far, by project and folder, as `review-verdicts.json` keeps them.
+    verdicts: skip::Store,
+    verdicts_path: Option<PathBuf>,
+    /// Files the model would leave out, shown for the user to confirm.
+    confirm_skips: Option<skip::Confirm>,
+    /// A dialog opened by work finishing, not by input, so the next commit animates it in.
+    animate_next: bool,
+    /// Whether a request is out. One at a time: files that change meanwhile are asked about
+    /// when it lands, so no answer is dropped.
+    skip_asking: bool,
+    skip_check: Latest<(String, Place, Result<skip::Verdicts, String>)>,
+    /// Why the last check failed, for the sidebar.
+    skip_error: Option<String>,
+    /// Whether the files that need no review are marked in the tree like the rest.
+    show_skipped: bool,
+    /// The Groq API key field on the settings page.
+    groq_key: TextEdit,
+    /// An unchanged file the main review shows whole, instead of a changed row.
+    viewing: Option<FileChange>,
     /// The composer is open.
     composing: bool,
     /// Every reference put in the draft, by its pill's id; the draft's pills say which are
@@ -88,12 +138,13 @@ struct State {
     references: Vec<(String, LineReference)>,
     next_reference: u64,
     draft: TextEdit,
-    /// Claude sessions found for the open project; `None` until the first check lands.
+    /// Agent sessions found for the open project; `None` until the first check lands.
     sessions: Option<Vec<SessionChoice>>,
     /// The session picked when more than one could take the message, by pid.
-    chosen: Option<u32>,
+    chosen: Option<agents::Pick>,
     /// The open project's folders, read by the background session check.
-    agent_folders: Arc<Mutex<Vec<PathBuf>>>,
+    /// The open project's folders, where agent sessions are looked for.
+    agent_folders: Arc<Mutex<Vec<Place>>>,
     session_check: Arc<Latest<Vec<SessionChoice>>>,
     sending: bool,
     sends: Latest<Result<String, String>>,
@@ -104,6 +155,8 @@ struct State {
     /// The file row being accepted (or un-accepted), and the git call doing it.
     accepting: Option<String>,
     accepts: Latest<Result<(), String>>,
+    /// The file whose panes close once its accept goes through.
+    close_on_accept: Option<String>,
     /// Commit: the dialog when no agent takes it, the attempt in flight, and its outcome.
     commit_dialog: Option<commit::Dialog>,
     committing: bool,
@@ -116,48 +169,144 @@ struct State {
     palette: Option<palette::Open>,
 }
 
-/// How often to look for Claude sessions again, as GPUI's footer did.
+/// How often to look for agent sessions again, as GPUI's footer did.
 const AGENT_POLL: Duration = Duration::from_secs(4);
 
+#[derive(Clone)]
 enum OpenRequest {
     Quick(String),
-    Folder { project: Project, path: String },
-    Create { name: String, paths: Vec<String> },
+    Folder { project: Project, folder: Place },
+    /// A new project of `folders`, each a path on this machine or on a host.
+    Create { name: String, folders: Vec<Place> },
+    /// A folder on SSH host `host`, as a path there.
+    Remote { host: String, path: String },
+    /// `then`, once `key` is recorded as `host`'s.
+    Trust { host: String, key: UnknownHostKey, then: Box<OpenRequest> },
+}
+
+/// Why a project didn't open.
+enum Failure {
+    Said(String),
+    /// The host's key isn't in `known_hosts`: the window shows its fingerprint and asks.
+    UnknownHost(HostKeyAsk),
+}
+
+/// A first connection to a host, waiting on the user to trust the key it offered.
+#[derive(Clone)]
+pub struct HostKeyAsk {
+    pub host: String,
+    pub key: UnknownHostKey,
+    /// What was being opened, opened again once the key is trusted.
+    retry: OpenRequest,
 }
 
 impl OpenRequest {
-    fn run(self) -> Result<(Project, RepoDiff), String> {
+    fn run(self) -> Result<(Project, Place, RepoDiff), Failure> {
         let store = Projects::current();
+        let retry = self.clone();
         let (project, root, save) = match self {
             Self::Quick(path) => {
-                let root = review::resolve(&path)?;
+                let root = review::resolve(&path).map_err(Failure::Said)?;
                 let existing = store.as_ref().and_then(|store| {
                     store
                         .list()
                         .into_iter()
-                        .find(|project| project.folders.contains(&root))
+                        .find(|project| project.folders.contains(&Place::local(root.clone())))
                 });
                 let save = existing.is_none();
                 (
                     existing.unwrap_or_else(|| Project::single(root.clone())),
-                    root,
+                    Place::local(root),
                     save,
                 )
             }
-            Self::Folder { project, path } => (project, review::resolve(&path)?, false),
-            Self::Create { name, paths } => {
-                let project = Project::from_paths(&name, &paths)?;
+            Self::Folder { project, folder } => (project, resolve_place(&folder, &retry)?, false),
+            Self::Create { name, folders } => {
+                let mut roots: Vec<Place> = Vec::new();
+                for folder in &folders {
+                    let root = resolve_place(folder, &retry)?;
+                    if !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                }
+                let project = Project::named(&name, roots)
+                    .ok_or_else(|| Failure::Said("Add a folder for the project.".into()))?;
                 let root = project.folders[0].clone();
                 (project, root, true)
             }
+            Self::Remote { host, path } => {
+                let root = resolve_on(&host, &path, &retry)?;
+                let existing = store.as_ref().and_then(|store| {
+                    store.list().into_iter().find(|project| {
+                        project.folders.contains(&Place { host: Some(host.clone()), root: root.clone() })
+                    })
+                });
+                let save = existing.is_none();
+                (
+                    existing.unwrap_or_else(|| Project::remote(host.clone(), root.clone())),
+                    Place { host: Some(host), root },
+                    save,
+                )
+            }
+            Self::Trust { host, key, then } => {
+                let args = ssh::hosts().args(&host);
+                review::runtime()
+                    .block_on(ssh::hosts::trust(&host, &args, &key))
+                    .map_err(|error| Failure::Said(error.message().to_owned()))?;
+                return then.run();
+            }
         };
-        let repo = review::load_repo(&root)?;
-        if save && let Some(store) = store {
-            store
-                .remember(&project)
-                .map_err(|error| format!("Couldn't save {}: {error}", project.name))?;
+        let repo = review::load_repo(&root).map_err(Failure::Said)?;
+        let mut project = project;
+        project.opened = projects::now_millis();
+        if let Some(store) = store {
+            if save {
+                store
+                    .remember(&project)
+                    .map_err(|error| Failure::Said(format!("Couldn't save {}: {error}", project.name)))?;
+            } else {
+                match store.edit(&project.id, |saved| {
+                    saved.opened = project.opened;
+                    Ok(())
+                }) {
+                    // The file's pick is the latest: the one in memory may predate it.
+                    Ok(saved) => project.agent = saved.agent,
+                    // Only the recents order depends on it; the project still opens.
+                    Err(error) => eprintln!("Couldn't note that {} was opened: {error}", project.name),
+                }
+            }
         }
-        Ok((project, repo))
+        Ok((project, root, repo))
+    }
+}
+
+/// The repository root at or above `path` on `host`. A host whose key isn't known yet
+/// comes back as the question to ask, with `retry` to run once it's answered.
+/// The repository root at or above `folder`, on whichever machine it's on.
+fn resolve_place(folder: &Place, retry: &OpenRequest) -> Result<Place, Failure> {
+    let root = match &folder.host {
+        None => review::resolve(&folder.root).map_err(Failure::Said)?,
+        Some(host) => resolve_on(host, &folder.root, retry)?,
+    };
+    Ok(Place { host: folder.host.clone(), root })
+}
+
+fn resolve_on(host: &str, path: &str, retry: &OpenRequest) -> Result<String, Failure> {
+    let error = match review::runtime().block_on(review::resolve_remote(host, path)) {
+        Ok(root) => return Ok(root),
+        Err(error) => error,
+    };
+    let onlydiffs_core::error::AppError::SshUnknownHost(_) = error else {
+        return Err(Failure::Said(error.message().to_owned()));
+    };
+    let args = ssh::hosts().args(host);
+    match review::runtime().block_on(ssh::hosts::unknown_key(host, &args)) {
+        Ok(key) => Err(Failure::UnknownHost(HostKeyAsk {
+            host: host.to_owned(),
+            key,
+            retry: retry.clone(),
+        })),
+        Err(error) => Err(Failure::Said(error.message().to_owned())),
     }
 }
 
@@ -170,8 +319,17 @@ impl State {
             projects: Vec::new(),
             active_project: None,
             last_folder: HashMap::new(),
-            wake: ascii_wake::Wake::default(),
             repo: None,
+            host: None,
+            remote_host: TextEdit::new(""),
+            remote_path: TextEdit::new(""),
+            ssh_prompt: None,
+            ssh_answer: TextEdit::new(""),
+            add_host: None,
+            new_project: None,
+            host_key: None,
+            remote_watch: None,
+            hosts_seen: 0,
             selected: None,
             patch: None,
             opening: false,
@@ -192,6 +350,20 @@ impl State {
             repo_watcher: RepoWatcher::new(),
             reloads: Arc::new(Latest::default()),
             patches: Latest::default(),
+            all_files: Vec::new(),
+            tree: files::Files::new(),
+            listing: Latest::default(),
+            skips: skip::Skips::new(),
+            verdicts: skip::Store::default(),
+            verdicts_path: None,
+            skip_asking: false,
+            confirm_skips: None,
+            animate_next: false,
+            skip_check: Latest::default(),
+            skip_error: None,
+            show_skipped: false,
+            groq_key: TextEdit::new(""),
+            viewing: None,
             composing: false,
             references: Vec::new(),
             next_reference: 0,
@@ -207,6 +379,7 @@ impl State {
             palette: None,
             accepting: None,
             accepts: Latest::default(),
+            close_on_accept: None,
             commit_dialog: None,
             committing: false,
             commit_jobs: Latest::default(),
@@ -243,7 +416,6 @@ impl State {
             self.opening = false;
             self.error = None;
             self.home = false;
-            self.wake = ascii_wake::Wake::default();
         } else if let Some(project) = self
             .projects
             .iter()
@@ -256,26 +428,19 @@ impl State {
                 .filter(|folder| project.folders.contains(folder))
                 .or_else(|| project.folders.first())
                 .cloned();
-            if let Some(path) = path {
-                self.request(OpenRequest::Folder { project, path });
+            if let Some(folder) = path {
+                self.request(OpenRequest::Folder { project, folder });
             }
         }
     }
 
-    fn open_folder(&mut self, path: &str) {
-        if self
-            .repo
-            .as_ref()
-            .is_some_and(|repo| repo.repo_path == path)
-        {
+    fn open_folder(&mut self, folder: &Place) {
+        if self.place().as_ref() == Some(folder) {
             self.repos.cancel();
             self.opening = false;
             self.error = None;
         } else if let Some(project) = self.current_project().cloned() {
-            self.request(OpenRequest::Folder {
-                project,
-                path: path.to_owned(),
-            });
+            self.request(OpenRequest::Folder { project, folder: folder.clone() });
         }
     }
 
@@ -289,9 +454,9 @@ impl State {
             |state: &mut Self, answer, _| match answer {
                 Ok(Some(paths)) if !paths.is_empty() => state.request(OpenRequest::Create {
                     name: state.project_name.text.to_owned(),
-                    paths: paths
+                    folders: paths
                         .into_iter()
-                        .map(|path| path.to_string_lossy().into_owned())
+                        .map(|path| Place::local(path.to_string_lossy().into_owned()))
                         .collect(),
                 }),
                 Ok(Some(_)) => {}
@@ -303,6 +468,193 @@ impl State {
 
     fn split(&self) -> bool {
         self.settings.diff_layout == settings::DiffLayout::Split
+    }
+
+    /// Saves the Groq API key as typed (none when blank) and asks about the open change set.
+    fn save_groq_key(&mut self) {
+        let key = self.groq_key.text.trim().to_owned();
+        self.settings.groq_api_key = (!key.is_empty()).then_some(key);
+        if let Some(path) = &self.settings_path
+            && let Err(error) = self.settings.save(path)
+        {
+            self.error = Some(format!("Couldn't save settings: {error}"));
+        }
+        self.ask_skips();
+    }
+
+    /// The open folder of the open project, by project id.
+    fn open_folder_of_project(&self) -> Option<(String, Place)> {
+        Some((self.active_project.clone()?, self.place()?))
+    }
+
+    /// Marks the open folder's changed files that its saved verdicts skip; true when that
+    /// changed which. Without a key, none.
+    fn refresh_skips(&mut self) -> bool {
+        let skips = match (&self.settings.groq_api_key, self.open_folder_of_project(), &self.repo) {
+            (Some(_), Some((project, place)), Some(repo)) => match self.verdicts.folder(&project, &place) {
+                Some(verdicts) => skip::skips(verdicts, repo.files.iter().map(|file| file.path.as_str())),
+                None => skip::Skips::new(),
+            },
+            _ => skip::Skips::new(),
+        };
+        let changed = skips != self.skips;
+        self.skips = skips;
+        changed
+    }
+
+    /// Opens the confirmation for the open folder's changed files the model would leave out
+    /// and the user hasn't confirmed, if there are any.
+    fn offer_confirmation(&mut self) {
+        let files = self.verdict_files(|verdicts, changed| skip::awaiting(verdicts, changed));
+        let Some((project, place)) = self.open_folder_of_project().filter(|_| !files.is_empty()) else { return };
+        // An open one keeps the choices made in it so far.
+        let keep = match self.confirm_skips.take() {
+            Some(open) if open.project == project && open.place == place && !open.ignored => open.keep,
+            _ => Default::default(),
+        };
+        self.confirm_skips = Some(skip::Confirm { project, place, files, keep, ignored: false });
+    }
+
+    /// Opens the files already ignored, to take some back into the review.
+    fn open_ignored(&mut self) {
+        let files = self.verdict_files(|verdicts, changed| skip::ignored(verdicts, changed));
+        let Some((project, place)) = self.open_folder_of_project().filter(|_| !files.is_empty()) else { return };
+        self.confirm_skips = Some(skip::Confirm { project, place, files, keep: Default::default(), ignored: true });
+    }
+
+    /// The open folder's changed files `pick` chooses by their verdicts.
+    fn verdict_files(
+        &self,
+        pick: fn(&skip::Verdicts, Vec<&str>) -> Vec<(String, skip::Verdict)>,
+    ) -> Vec<(String, skip::Verdict)> {
+        let (Some((project, place)), Some(repo)) = (self.open_folder_of_project(), &self.repo) else { return Vec::new() };
+        let Some(verdicts) = self.verdicts.folder(&project, &place) else { return Vec::new() };
+        pick(verdicts, repo.files.iter().map(|file| file.path.as_str()).collect())
+    }
+
+    /// How many changed files wait for the user to confirm leaving them out.
+    pub fn awaiting_count(&self) -> usize {
+        self.verdict_files(|verdicts, changed| skip::awaiting(verdicts, changed)).len()
+    }
+
+    /// Flips whether the user reviews `path` anyway, in the open confirmation.
+    pub fn toggle_keep(&mut self, path: &str) {
+        if let Some(confirm) = &mut self.confirm_skips
+            && !confirm.keep.remove(path)
+        {
+            confirm.keep.insert(path.to_owned());
+        }
+    }
+
+    /// Confirms the list as it stands: the files kept for review are confirmed with them, the
+    /// rest are left out from now on. Saved at once.
+    fn accept_skips(&mut self) {
+        let Some(confirm) = self.confirm_skips.take() else { return };
+        if let Some(verdicts) = self.verdicts.folder_mut(&confirm.project, &confirm.place) {
+            for (path, _) in &confirm.files {
+                if let Some(verdict) = verdicts.get_mut(path) {
+                    verdict.confirm(confirm.keep.contains(path));
+                }
+            }
+        }
+        if let Some(path) = &self.verdicts_path
+            && let Err(error) = self.verdicts.save(path)
+        {
+            self.error = Some(format!("Couldn't keep the review verdicts: {error}"));
+        }
+        if self.refresh_skips() {
+            self.rebuild_tree();
+        }
+    }
+
+    /// Closes the confirmation undecided: the files stay in the review, unconfirmed, and it's
+    /// offered again when the project opens or more files would be left out.
+    fn later_skips(&mut self) {
+        self.confirm_skips = None;
+    }
+
+    /// Shows what the saved verdicts say, then asks Groq about the changed files that have
+    /// none yet: only those are sent. Nothing is asked without a key, while a request is out,
+    /// or when every changed file has a verdict.
+    fn ask_skips(&mut self) {
+        if self.refresh_skips() {
+            self.rebuild_tree();
+        }
+        let Some(key) = self.settings.groq_api_key.clone() else {
+            self.skip_error = None;
+            return;
+        };
+        if self.skip_asking {
+            return;
+        }
+        let (Some((project, place)), Some(repo)) = (self.open_folder_of_project(), &self.repo) else { return };
+        let name = self.current_project().map_or("", |project| project.name.as_str());
+        let known = self.verdicts.folder(&project, &place).cloned().unwrap_or_default();
+        let ask = skip::Ask::new_files(name, &place, repo, &self.all_files, &known);
+        if ask.files.is_empty() {
+            return;
+        }
+        self.skip_asking = true;
+        self.skip_check.request((project, place, ask), move |(project, place, ask)| {
+            let result = review::runtime().block_on(skip::judge(&key, &ask));
+            (project, place, result)
+        });
+    }
+
+    /// Takes a finished request: keeps its verdicts on disk, marks the files they skip, and
+    /// asks about any file that changed meanwhile. True when the tree changed.
+    fn poll_skips(&mut self) -> bool {
+        let Some((project, place, result)) = self.skip_check.take() else { return false };
+        self.skip_asking = false;
+        match result {
+            Ok(verdicts) => {
+                let more = verdicts.values().any(skip::Verdict::awaiting);
+                self.verdicts.add(&project, &place, verdicts);
+                if let Some(path) = &self.verdicts_path
+                    && let Err(error) = self.verdicts.save(path)
+                {
+                    eprintln!("Couldn't keep the review verdicts: {error}");
+                }
+                self.skip_error = None;
+                if more {
+                    let was_open = self.confirm_skips.is_some();
+                    self.offer_confirmation();
+                    // It opens unasked, mid-read: let it arrive rather than appear.
+                    self.animate_next |= !was_open && self.confirm_skips.is_some();
+                }
+                // Files that changed while it was out.
+                self.ask_skips();
+            }
+            Err(error) => {
+                eprintln!("Couldn't check which files need review: {error}");
+                // Asked again on the next change or a retry, not straight away.
+                self.skip_error = Some(error);
+            }
+        }
+        self.refresh_skips();
+        self.rebuild_tree();
+        true
+    }
+
+    fn retry_skips(&mut self) {
+        self.skip_error = None;
+        self.ask_skips();
+    }
+
+    fn toggle_skipped(&mut self) {
+        self.show_skipped = !self.show_skipped;
+        self.rebuild_tree();
+    }
+
+    /// Lists every file in the sidebar, or only the changed files that need review.
+    fn set_show_all_files(&mut self, all: bool) {
+        self.settings.show_all_files = all;
+        if let Some(path) = &self.settings_path
+            && let Err(error) = self.settings.save(path)
+        {
+            self.error = Some(format!("Couldn't save settings: {error}"));
+        }
+        self.rebuild_tree();
     }
 
     fn set_layout(&mut self, layout: settings::DiffLayout) {
@@ -357,17 +709,23 @@ impl State {
     }
 
     fn refresh(&mut self) {
-        if let Some(repo) = &self.repo {
-            reload(&self.reloads, repo.repo_path.clone());
+        if let Some(place) = self.place() {
+            reload(&self.reloads, place);
         }
     }
 
-    /// Claude sessions that would take a message now.
+    /// Where the open repository is.
+    fn place(&self) -> Option<Place> {
+        let repo = self.repo.as_ref()?;
+        Some(Place { host: self.host.clone(), root: repo.repo_path.clone() })
+    }
+
+    /// Agent sessions that would take a message now.
     fn ready_sessions(&self) -> Vec<&SessionChoice> {
         self.sessions
             .iter()
             .flatten()
-            .filter(|choice| choice.tie.agent == Agent::Claude && choice.unavailable.is_none())
+            .filter(|choice| choice.unavailable.is_none())
             .collect()
     }
 
@@ -376,13 +734,31 @@ impl State {
         let ready = self.ready_sessions();
         ready
             .iter()
-            .find(|choice| Some(choice.tie.pid) == self.chosen)
+            .find(|choice| self.chosen.as_ref().is_some_and(|pick| pick.is(choice)))
             .or_else(|| (ready.len() == 1).then(|| &ready[0]))
             .copied()
     }
 
     fn check_agents(&self) {
         check_agents(&self.session_check, &self.agent_folders);
+    }
+
+    /// Picks the session that takes this project's messages from now on, and keeps the pick
+    /// with the project for the next time it opens.
+    pub fn choose(&mut self, pick: agents::Pick) {
+        self.chosen = Some(pick.clone());
+        let Some(id) = self.active_project.clone() else { return };
+        if let Some(project) = self.projects.iter_mut().find(|project| project.id == id) {
+            project.agent = Some(pick.clone());
+        }
+        if let Some(store) = Projects::current()
+            && let Err(error) = store.edit(&id, |saved| {
+                saved.agent = Some(pick);
+                Ok(())
+            })
+        {
+            eprintln!("Couldn't remember the session picked: {error}");
+        }
     }
 
     fn send(&mut self) {
@@ -398,7 +774,7 @@ impl State {
             self.sent = Some(Err(if self.ready_sessions().is_empty() {
                 agents::claude::explain_unreachable(&[])
             } else {
-                "Choose a Claude session first.".into()
+                "Choose an agent session first.".into()
             }));
             return;
         };
@@ -417,38 +793,72 @@ impl State {
         });
     }
 
-    /// Starts following `root`; re-watching the folder already followed is free.
-    fn watch(&self, root: &str) {
+    /// Starts following `place`; re-watching the folder already followed is free. A host
+    /// watches its own repository and says when it changes; moving off it stops that.
+    fn watch(&mut self, place: &Place) {
+        if self.remote_watch.as_ref().is_some_and(|watched| watched != place)
+            && let Some(old) = self.remote_watch.take()
+        {
+            review::runtime().spawn(async move {
+                if let Ok(repo) = old.repository().await {
+                    let _ = repo.set_watched(false).await;
+                }
+            });
+        }
+        if place.host.is_some() {
+            self.remote_watch = Some(place.clone());
+            let place = place.clone();
+            review::runtime().spawn(async move {
+                if let Ok(repo) = place.repository().await
+                    && let Err(error) = repo.set_watched(true).await
+                {
+                    eprintln!("Couldn't watch {}: {}", place.display(), error.message());
+                }
+            });
+            return;
+        }
         let reloads = Arc::clone(&self.reloads);
-        let path = root.to_owned();
+        let at = place.clone();
         self.repo_watcher
-            .watch(root.into(), move || reload(&reloads, path.clone()));
+            .watch(place.root.clone().into(), move || reload(&reloads, at.clone()));
     }
 
     /// Takes a fresh read of the folder on screen without leaving the file being read:
     /// the same file stays selected and its old diff stays up until the new one lands.
     fn apply_reload(&mut self, repo: RepoDiff) {
-        let selected = self
-            .repo
-            .as_ref()
-            .and_then(|old| old.files.get(self.selected?))
-            .map(|file| (file.id.clone(), file.path.clone()));
+        let shown = self.main_file().map(|file| (file.id.clone(), file.path.clone()));
+        let viewing = self.viewing.is_some();
         // An accepted file comes back as a staged row with a new id; stay on it.
-        let kept = selected.and_then(|(id, path)| {
-            let file = accept::follow(&repo.files, &id, &path)?;
+        let kept = shown.as_ref().and_then(|(id, path)| {
+            let file = accept::follow(&repo.files, id, path)?;
             repo.files.iter().position(|other| other.id == file.id)
         });
-        let index = kept.or((!repo.files.is_empty()).then_some(0));
+        // Whether the file shown is still there: on a host, by the last listing of it.
+        let there = |path: &str| match &self.host {
+            None => Path::new(&repo.repo_path).join(path).is_file(),
+            Some(_) => self.all_files.iter().any(|file| file == path),
+        };
+        let still_there = shown.as_ref().is_some_and(|(_, path)| there(path));
         self.repo = Some(repo);
         self.reload_panes();
-        match index {
-            Some(index) => self.load_patch(index, kept.is_none()),
-            None => {
-                self.generation += 1;
-                self.selected = None;
-                self.patch = None;
-            }
+        match (kept, shown) {
+            // Still changed (or changed now): its diff, without blanking what's up.
+            (Some(index), _) => self.load_patch(index, viewing),
+            // No longer changed (committed, reverted), or never was: the file whole, while
+            // it's there.
+            (None, Some((_, path))) if still_there => self.view_unchanged(&path, !viewing),
+            _ => match self.repo.as_ref().is_some_and(|repo| !repo.files.is_empty()) {
+                true => self.load_patch(0, true),
+                false => {
+                    self.generation += 1;
+                    self.selected = None;
+                    self.viewing = None;
+                    self.patch = None;
+                }
+            },
         }
+        self.rebuild_tree();
+        self.list_files();
     }
 
     fn request(&mut self, request: OpenRequest) {
@@ -466,15 +876,16 @@ impl State {
         let Some(file) = repo.files.get(index).cloned() else {
             return;
         };
-        let root = repo.repo_path.clone();
+        let Some(place) = self.place() else { return };
         self.selected = Some(index);
+        self.viewing = None;
         if clear {
             self.patch = None;
         }
         self.generation += 1;
         let generation = self.generation;
-        self.patches.request((root, file), move |(root, file)| {
-            (generation, review::load_patch(Path::new(&root), &file))
+        self.patches.request((place, file), move |(place, file)| {
+            (generation, review::load_patch(&place, &file))
         });
     }
 
@@ -488,13 +899,10 @@ impl State {
                 && !self.opening
                 && let Some(id) = self.active_project.clone()
             {
+                let place = self.place();
                 match self.current_project() {
                     None => self.projects(),
-                    Some(project)
-                        if self
-                            .repo
-                            .as_ref()
-                            .is_some_and(|repo| !project.folders.contains(&repo.repo_path)) =>
+                    Some(project) if place.as_ref().is_some_and(|place| !project.folders.contains(place)) =>
                     {
                         self.active_project = None;
                         self.open_project(&id);
@@ -507,48 +915,61 @@ impl State {
         if let Some(result) = self.repos.take() {
             self.opening = false;
             match result {
-                Ok((project, repo)) => {
+                Ok((project, place, repo)) => {
                     if !self.projects.iter().any(|known| known.id == project.id) {
                         self.projects.push(project.clone());
                     }
-                    self.last_folder
-                        .insert(project.id.clone(), repo.repo_path.clone());
+                    self.last_folder.insert(project.id.clone(), place.clone());
                     if let Ok(mut folders) = self.agent_folders.lock() {
-                        *folders = project.folders.iter().map(PathBuf::from).collect();
+                        *folders = project.folders.clone();
                     }
                     if self.active_project.as_deref() != Some(project.id.as_str()) {
-                        self.chosen = None;
+                        self.chosen = project.agent.clone();
                     }
                     self.close_composer();
                     self.check_agents();
                     self.active_project = Some(project.id);
                     self.project_name = TextEdit::new("");
                     self.home = false;
-                    self.wake = ascii_wake::Wake::default();
+                    let same_folder = self.place().as_ref() == Some(&place);
                     let previous = self
                         .repo
                         .as_ref()
-                        .filter(|old| old.repo_path == repo.repo_path)
+                        .filter(|_| same_folder)
                         .and_then(|old| old.files.get(self.selected?))
                         .and_then(|old| repo.files.iter().position(|file| file.id == old.id));
                     self.generation += 1;
                     self.selected = None;
+                    self.viewing = None;
                     self.patch = None;
                     self.clear_panes();
                     let has_changes = !repo.files.is_empty();
-                    self.watch(&repo.repo_path);
+                    self.watch(&place);
+                    self.host = place.host.clone();
                     self.repo = Some(repo);
+                    if !same_folder {
+                        self.all_files.clear();
+                        self.tree = files::Files::new();
+                    }
                     if has_changes {
                         self.select(previous.unwrap_or(0));
                     }
+                    self.rebuild_tree();
+                    self.list_files();
+                    // Left out last time without a word from the user: ask now.
+                    self.confirm_skips = None;
+                    if self.settings.groq_api_key.is_some() {
+                        self.offer_confirmation();
+                    }
                 }
-                Err(error) => self.error = Some(error),
+                Err(Failure::Said(error)) => self.error = Some(error),
+                Err(Failure::UnknownHost(ask)) => self.host_key = Some(ask),
             }
             changed = true;
         }
-        if let Some((root, result)) = self.reloads.take()
+        if let Some((place, result)) = self.reloads.take()
             && !self.opening
-            && self.repo.as_ref().is_some_and(|repo| repo.repo_path == root)
+            && self.place().as_ref() == Some(&place)
         {
             match result {
                 Ok(repo) => self.apply_reload(repo),
@@ -557,13 +978,8 @@ impl State {
             changed = true;
         }
         if let Some(sessions) = self.session_check.take() {
-            if self.chosen.is_some_and(|pid| {
-                !sessions
-                    .iter()
-                    .any(|choice| choice.tie.pid == pid && choice.unavailable.is_none())
-            }) {
-                self.chosen = None;
-            }
+            // A pick is kept while its session is missing: a host that answered slowly once
+            // shouldn't forget it. It just matches nothing until the session is back.
             self.sessions = Some(sessions);
             changed = true;
         }
@@ -584,6 +1000,9 @@ impl State {
         changed |= self.poll_panes();
         changed |= self.poll_commit();
         changed |= self.poll_accept();
+        changed |= self.poll_listing();
+        changed |= self.poll_skips();
+        changed |= self.poll_hosts();
         let update = self.updater.status();
         if update != self.update {
             self.update = update;
@@ -599,7 +1018,7 @@ impl State {
     }
 }
 
-fn check_agents(check: &Latest<Vec<SessionChoice>>, folders: &Mutex<Vec<PathBuf>>) {
+fn check_agents(check: &Latest<Vec<SessionChoice>>, folders: &Mutex<Vec<Place>>) {
     let folders = folders.lock().map(|folders| folders.clone()).unwrap_or_default();
     if !folders.is_empty() {
         check.request(folders, |folders| {
@@ -608,10 +1027,10 @@ fn check_agents(check: &Latest<Vec<SessionChoice>>, folders: &Mutex<Vec<PathBuf>
     }
 }
 
-fn reload(reloads: &Latest<(String, Result<RepoDiff, String>)>, root: String) {
-    reloads.request(root, |root| {
-        let result = review::load_repo(&root);
-        (root, result)
+fn reload(reloads: &Latest<(Place, Result<RepoDiff, String>)>, place: Place) {
+    reloads.request(place, |place| {
+        let result = review::load_repo(&place);
+        (place, result)
     });
 }
 
@@ -649,6 +1068,11 @@ fn fixture(state: &mut State) {
         old: syntax::highlight("src/review/rules.rs", before),
         new: syntax::highlight("src/review/rules.rs", after),
     })));
+    // The rest of the project, unchanged, as `git ls-files` lists it.
+    state.all_files = ["Cargo.toml", "README.md", "src/main.rs", "src/review/mod.rs", "src/review/rules.rs", "src/view.rs", "tests/review_rules.rs"]
+        .map(String::from)
+        .to_vec();
+    state.rebuild_tree();
 }
 
 fn claude_session(pid: u32, title: &str, cwd: &str) -> SessionChoice {
@@ -658,6 +1082,7 @@ fn claude_session(pid: u32, title: &str, cwd: &str) -> SessionChoice {
             pid,
             cwd: cwd.into(),
             title: Some(title.into()),
+            host: None,
         },
         unavailable: None,
         channel: true,
@@ -670,8 +1095,33 @@ fn rex_route_fixture(state: &mut State) {
     fixture(state);
     let mut session = claude_session(4242, "review rules", "/Code/review-workbench");
     session.channel = false;
-    session.rex = Some(agents::rex::Pane { session_id: "session:1".into(), block_id: "block:1".into() });
+    session.rex = Some(agents::rex::Pane { server: None, session_id: "session:1".into(), block_id: "block:1".into() });
     state.sessions = Some(vec![session]);
+}
+
+/// OpenCode and Antigravity in one folder on a host, in two panes of one Rex session, and
+/// neither picked yet: the composer asks which.
+fn agents_on_host_fixture(state: &mut State) {
+    composer_fixture(state);
+    state.host = Some("rig".into());
+    let typed = |agent, pid: u32, block: &str| SessionChoice {
+        tie: agents::Tie {
+            agent,
+            pid,
+            cwd: "/home/me/Lab/nitroui".into(),
+            title: Some("calm-alcove".into()),
+            host: Some("rig".into()),
+        },
+        unavailable: None,
+        channel: false,
+        rex: Some(agents::rex::Pane {
+            server: Some("rig".into()),
+            session_id: "session:1".into(),
+            block_id: block.into(),
+        }),
+    };
+    state.sessions = Some(vec![typed(Agent::OpenCode, 302692, "block:1"), typed(Agent::Antigravity, 380041, "block:2")]);
+    state.chosen = None;
 }
 
 fn composer_fixture(state: &mut State) {
@@ -680,7 +1130,7 @@ fn composer_fixture(state: &mut State) {
         claude_session(4242, "review rules", "/Code/review-workbench"),
         claude_session(4343, "shared ui", "/Code/shared-ui"),
     ]);
-    state.chosen = Some(4242);
+    state.chosen = Some(agents::Pick { agent: Agent::Claude, pid: 4242, host: None });
     state.draft = TextEdit::new("Replace ");
     state.compose(LineReference {
         path: "src/review/rules.rs".into(),
@@ -766,9 +1216,84 @@ fn light_fixture(state: &mut State) {
     state.settings.theme = Some("porcelain-morning".into());
 }
 
+/// The picker with hosts added and a project on one of them.
+fn remote_fixture(state: &mut State) {
+    projects_fixture(state);
+    state.projects.insert(1, Project::remote("build-box".into(), "/srv/payments".into()));
+    for name in ["docs", "infra", "mobile"] {
+        state.projects.push(Project::single(format!("/Code/{name}")));
+    }
+    // Opened most recently: payments, then site; the rest in the order they were added.
+    state.projects[1].opened = 2;
+    state.projects[2].opened = 1;
+    state.settings.ssh_hosts = vec![
+        onlydiffs_core::contract::SshHostEntry { alias: "build-box".into(), args: vec!["-p".into(), "2222".into()] },
+        onlydiffs_core::contract::SshHostEntry { alias: "me@10.0.0.4".into(), args: Vec::new() },
+    ];
+    state.remote_host = TextEdit::new("build-box");
+    state.remote_path = TextEdit::new("~/code/payments");
+}
+
+fn new_project_fixture(state: &mut State) {
+    projects_fixture(state);
+    state.settings.ssh_hosts =
+        vec![onlydiffs_core::contract::SshHostEntry { alias: "build-box".into(), args: Vec::new() }];
+    state.new_project = Some(new_project::NewProject {
+        title: TextEdit::new("payments"),
+        folders: vec![
+            new_project::FolderField::new(None, "~/code/payments-api"),
+            new_project::FolderField::new(Some("build-box".into()), "~/code/payments-web"),
+        ],
+        error: None,
+        awaiting_host: None,
+    });
+}
+
+fn add_host_fixture(state: &mut State) {
+    remote_fixture(state);
+    state.add_host = Some(remote::AddHost { address: TextEdit::new("ssh me@10.0.0.4 -p 2222"), error: None });
+}
+
+fn ssh_prompt_fixture(state: &mut State) {
+    remote_fixture(state);
+    state.ssh_prompt = Some(ssh::PromptView {
+        id: 1,
+        host: "build-box".into(),
+        text: "Enter passphrase for key '/Users/me/.ssh/id_ed25519':".into(),
+        secret: true,
+    });
+    state.ssh_answer = TextEdit::new("hunter2");
+}
+
+fn host_key_fixture(state: &mut State) {
+    remote_fixture(state);
+    state.host_key = Some(HostKeyAsk {
+        host: "build-box".into(),
+        key: UnknownHostKey::example(
+            "[build-box]:2222",
+            "ssh-ed25519",
+            "SHA256:Rk3hSmkqF0y8m8Ewc4RgnAf3xmBxk0g4mSGbyV2Y1/4",
+        ),
+        retry: OpenRequest::Remote { host: "build-box".into(), path: "~/code/payments".into() },
+    });
+}
+
+/// A project on a host, under review.
+fn remote_review_fixture(state: &mut State) {
+    fixture(state);
+    state.host = Some("build-box".into());
+}
+
+fn settings_hosts_fixture(state: &mut State) {
+    settings_fixture(state);
+    let mut hosts = State::new(String::new());
+    remote_fixture(&mut hosts);
+    state.settings.ssh_hosts = hosts.settings.ssh_hosts;
+}
+
 fn projects_fixture(state: &mut State) {
     let mut workbench = Project::single("/Code/review-workbench".into());
-    workbench.folders.push("/Code/shared-ui".into());
+    workbench.folders.push(Place::local("/Code/shared-ui"));
     state.projects = vec![
         workbench,
         Project::single("/Code/site".into()),
@@ -777,6 +1302,11 @@ fn projects_fixture(state: &mut State) {
 }
 
 fn main() {
+    // `ssh` runs this binary as its `SSH_ASKPASS` helper, with the prompt as its only
+    // argument: then it carries that one prompt to the running app and its answer back.
+    if let Ok(socket) = std::env::var(ssh::askpass::ASKPASS_SOCKET_ENV) {
+        ssh::askpass::helper_main(&socket);
+    }
     if let Some(status) = cli::run(std::env::args().skip(1).collect()) {
         std::process::exit(status);
     }
@@ -808,23 +1338,62 @@ fn main() {
             state.sends.set_waker(waker.clone());
             state.commit_jobs.set_waker(waker.clone());
             state.accepts.set_waker(waker.clone());
+            state.listing.set_waker(waker.clone());
+            state.skip_check.set_waker(waker.clone());
             state.patches.set_waker(waker.clone());
             state.updater.set_waker(waker.clone());
+            ssh::hosts().set_waker(waker.clone());
+            // A host says when a repository it watches changes; read that one again.
+            let reloads = Arc::clone(&state.reloads);
+            ssh::hosts().on_change(move |host, root| {
+                reload(&reloads, Place { host: Some(host.to_owned()), root: root.to_owned() })
+            });
             state.waker = Some(waker);
         }),
-        poll: Some(|state, now, tx| {
+        poll: Some(|state, _now, tx| {
             let repo_changed = state.poll();
+            if std::mem::take(&mut state.animate_next) {
+                tx.animated();
+            }
             if std::mem::take(&mut state.clear_selection) {
                 tx.clear_text_selection();
             }
-            let wake_changed = state.home && state.wake.tick(now, tx);
-            repo_changed || wake_changed
+            repo_changed
         }),
         scenes: &[
             ("review", fixture),
             ("composer", composer_fixture),
+            ("agents-on-host", agents_on_host_fixture),
+            ("skipped", |state: &mut State| {
+                fixture(state);
+                state.skips = skip::Skips::from([
+                    ("tests/review_rules.rs".to_owned(), "generated test fixture".to_owned()),
+                    ("src/review/mod.rs".to_owned(), "module re-export only".to_owned()),
+                ]);
+                state.show_skipped = true;
+                state.rebuild_tree();
+            }),
+            ("confirm-skips", |state: &mut State| {
+                fixture(state);
+                let place = state.place().unwrap();
+                let project = state.active_project.clone().unwrap();
+                state.verdicts.add(&project, &place, skip::Verdicts::from([
+                    ("tests/review_rules.rs".to_owned(), skip::Verdict::new(10, "Generated test fixture")),
+                    ("src/review/mod.rs".to_owned(), skip::Verdict::new(30, "Module re-exports only")),
+                ]));
+                state.offer_confirmation();
+                state.toggle_keep("src/review/mod.rs");
+            }),
+            ("opening", |state: &mut State| {
+                projects_fixture(state);
+                state.opening = true;
+            }),
             ("split", split_fixture),
             ("palette", palette_fixture),
+            ("palette-ignored", |state: &mut State| {
+                palette_fixture(state);
+                state.skips = skip::Skips::from([("src/review/mod.rs".to_owned(), "re-exports".to_owned())]);
+            }),
             ("panes", panes_fixture),
             ("settings", settings_fixture),
             ("rex-theme", rex_fixture),
@@ -835,6 +1404,13 @@ fn main() {
             ("commit", commit_fixture),
             ("rex-route", rex_route_fixture),
             ("projects", projects_fixture),
+            ("remote", remote_fixture),
+            ("ssh-prompt", ssh_prompt_fixture),
+            ("add-host", add_host_fixture),
+            ("new-project", new_project_fixture),
+            ("host-key", host_key_fixture),
+            ("remote-review", remote_review_fixture),
+            ("settings-hosts", settings_hosts_fixture),
         ],
         ..AppSpec::new(
             "onlydiffs",
@@ -866,6 +1442,14 @@ fn main() {
         let mut state = State::new(initial.clone());
         state.settings_path = settings_path.clone();
         state.settings = saved.clone();
+        state.groq_key = TextEdit::new(saved.groq_api_key.clone().unwrap_or_default());
+        state.verdicts_path = skip::Store::path();
+        if let Some(path) = &state.verdicts_path {
+            state.verdicts = skip::Store::load(path);
+        }
+        for host in &saved.ssh_hosts {
+            ssh::hosts().set_args(&host.alias, host.args.clone());
+        }
         state
     })
         .on_ready(move |_| {
@@ -904,7 +1488,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     #[test]
-    fn bundled_nerd_font_faces_share_the_mono_family() {
+    fn bundled_mono_faces_share_the_mono_family() {
         for font in MONO_FONTS {
             assert!(
                 rune::text::add_font(*font)
@@ -948,7 +1532,121 @@ mod tests {
         assert!(rt.find("diff/src/review/rules.rs/true").is_some());
     }
 
-    /// With no Claude session, Commit asks for a message and commits everything itself.
+    /// With no agent session, Commit asks for a message and commits everything itself.
+    #[test]
+    fn new_project_takes_a_title_and_several_folders_and_opens_them() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for dir in &dirs {
+            for args in [&["init", "-q"][..], &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first"]] {
+                assert!(std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).status().unwrap().success());
+            }
+        }
+        let folder = |i: usize| dirs[i].path().canonicalize().unwrap().to_string_lossy().into_owned();
+        let press = |rt: &mut Runtime<State>, key: &str, at: f64| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(at);
+        };
+        let mut rt = Runtime::new(State::new(String::new()), view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        press(&mut rt, "new-project", 1.0 / 60.0);
+        assert!(rt.find("new-project-dialog").is_some(), "the button opens the dialog");
+
+        press(&mut rt, "new-project-create", 2.0 / 60.0);
+        assert!(rt.find("new-project-error").is_some(), "a project needs a folder");
+
+        press(&mut rt, "new-project-add-folder", 3.0 / 60.0);
+        assert!(rt.find("new-project-folder/1").is_some(), "a second folder field");
+        press(&mut rt, "new-project-add-folder", 4.0 / 60.0);
+        press(&mut rt, "new-project-remove/2", 5.0 / 60.0);
+        assert!(rt.find("new-project-folder/2").is_none(), "the third is removed again");
+
+        rt.update(|s, _| {
+            let dialog = s.new_project.as_mut().unwrap();
+            dialog.title = TextEdit::new("Payments");
+            dialog.folders[0].path = TextEdit::new(&folder(0));
+            dialog.folders[1].path = TextEdit::new("/no/such/folder");
+        });
+        rt.frame(6.0 / 60.0);
+        press(&mut rt, "new-project-create", 7.0 / 60.0);
+        assert!(rt.find("new-project-error").is_some(), "a missing folder is refused in the dialog");
+
+        rt.update(|s, _| s.new_project.as_mut().unwrap().folders[1].path = TextEdit::new(&folder(1)));
+        rt.frame(8.0 / 60.0);
+        press(&mut rt, "new-project-create", 9.0 / 60.0);
+        assert!(rt.find("new-project-dialog").is_none(), "creating closes the dialog");
+        assert!(poll_until(&mut rt.state, |s| s.active_project.is_some()), "error: {:?}", rt.state.error);
+        let project = rt.state.current_project().expect("the new project is open");
+        assert_eq!(project.name, "Payments");
+        assert_eq!(project.folders, [Place::local(folder(0)), Place::local(folder(1))]);
+    }
+
+    #[test]
+    fn a_folder_can_be_on_a_saved_host_or_one_added_from_its_menu() {
+        let press = |rt: &mut Runtime<State>, key: &str, at: f64| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(at);
+        };
+        let mut state = State::new(String::new());
+        state.settings.ssh_hosts =
+            vec![onlydiffs_core::contract::SshHostEntry { alias: "build-box".into(), args: Vec::new() }];
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        press(&mut rt, "new-project", 1.0 / 60.0);
+        assert!(rt.find("new-project-choose/0").is_some(), "a folder on this Mac can be chosen");
+
+        press(&mut rt, "new-project-machine/0", 2.0 / 60.0);
+        rt.resolve_popup(Some("build-box")).unwrap();
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.new_project.as_ref().unwrap().folders[0].host.as_deref(), Some("build-box"));
+        assert!(rt.find("new-project-choose/0").is_none(), "the system picker can't browse a host");
+
+        press(&mut rt, "new-project-add-folder", 4.0 / 60.0);
+        press(&mut rt, "new-project-machine/1", 5.0 / 60.0);
+        rt.resolve_popup(Some("new-host")).unwrap();
+        rt.frame(6.0 / 60.0);
+        assert!(rt.find("add-host-dialog").is_some(), "New Remote Host opens over the project");
+        rt.update(|s, _| s.add_host.as_mut().unwrap().address = TextEdit::new("gpu-box"));
+        rt.frame(7.0 / 60.0);
+        press(&mut rt, "add-host-confirm", 8.0 / 60.0);
+        let dialog = rt.state.new_project.as_ref().expect("the project dialog stays open");
+        assert_eq!(dialog.folders[1].host.as_deref(), Some("gpu-box"), "the row that asked gets the new host");
+        assert_eq!(dialog.folders[0].host.as_deref(), Some("build-box"));
+    }
+
+    #[test]
+    fn new_remote_host_saves_the_address_with_its_options() {
+        let mut rt = Runtime::new(State::new(String::new()), view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let (x, y) = rt.find("new-remote-host").expect("the home page button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("add-host-dialog").is_some(), "the button opens the dialog");
+
+        let (x, y) = rt.find("add-host-confirm").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("add-host-error").is_some(), "an empty address is refused");
+        assert!(rt.state.settings.ssh_hosts.is_empty());
+
+        rt.update(|s, _| s.add_host.as_mut().unwrap().address = TextEdit::new("ssh me@10.0.0.4 -p 2222"));
+        rt.frame(3.0 / 60.0);
+        let (x, y) = rt.find("add-host-confirm").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(4.0 / 60.0);
+        assert!(rt.find("add-host-dialog").is_none(), "adding closes the dialog");
+        let hosts = &rt.state.settings.ssh_hosts;
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].alias, "me@10.0.0.4");
+        assert_eq!(hosts[0].args, ["-p", "2222"]);
+    }
+
     #[test]
     fn commit_without_an_agent_asks_for_the_message_and_commits_everything() {
         let dir = tempfile::tempdir().unwrap();
@@ -1019,7 +1717,7 @@ mod tests {
 
         let mut state = State::new(String::new());
         state.home = false;
-        state.repo = Some(review::load_repo(&root_str).unwrap());
+        state.repo = Some(review::load_repo(&Place::local(root_str.clone())).unwrap());
         state.selected = Some(0);
         let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
@@ -1111,6 +1809,43 @@ mod tests {
         assert_eq!(render(both), (true, false));
     }
 
+    /// Accepting a file in an extra pane closes that pane once it's staged.
+    #[test]
+    fn accepting_a_file_closes_its_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").arg("-C").arg(root).args(args).status().unwrap().success())
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        std::fs::write(root.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b2\n").unwrap();
+
+        let mut state = State::new(String::new());
+        state.home = false;
+        state.repo = Some(review::load_repo(&Place::local(root.to_string_lossy())).unwrap());
+        state.select(0);
+        state.open_beside(1, panes::Place::Right);
+        assert!(poll_until(&mut state, |s| s.panes.iter().all(|pane| pane.patch.is_some())));
+        let id = state.panes[0].id;
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+
+        let (x, y) = rt.find("accept/unstaged:b.txt").expect("Accept in the pane's title bar");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(poll_until(&mut rt.state, |s| s.panes.is_empty()), "the pane closes");
+        assert!(rt.state.layout_contains_only_main(), "pane {id} is out of the layout");
+        assert_eq!(rt.state.main_file().map(|f| f.path.as_str()), Some("a.txt"), "the main review stays");
+    }
+
     fn poll_until(state: &mut State, done: impl Fn(&State) -> bool) -> bool {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -1154,7 +1889,7 @@ mod tests {
         let mut state = State::new(String::new());
         state.request(OpenRequest::Folder {
             project: Project::single(root.to_string_lossy().into_owned()),
-            path: root.to_string_lossy().into_owned(),
+            folder: Place::local(root.to_string_lossy().into_owned()),
         });
         assert!(
             poll_until(&mut state, |s| s
@@ -1296,78 +2031,6 @@ mod tests {
         assert_eq!(rt.state.settings.theme.as_deref(), Some("sonoran-dusk"));
     }
 
-    #[test]
-    fn a_file_opens_in_a_new_pane_from_its_context_menu_and_closes() {
-        let mut state = State::new(String::new());
-        fixture(&mut state);
-        let mut rt = Runtime::new(
-            state,
-            view::view,
-            WINDOW_SIZE,
-            Env {
-                system_dark: true,
-                scale: 1.0,
-            },
-        );
-        rt.frame(0.0);
-        let id = rt.state.repo.as_ref().unwrap().files[1].id.clone();
-        let (x, y) = rt.find(&format!("file/{id}")).expect("second file row");
-        rt.secondary_down(x, y);
-        rt.secondary_up(x, y);
-        rt.frame(1.0 / 60.0);
-        let menu = rt.popup_menu().expect("a context menu");
-        assert!(menu.find("open-right").is_some_and(|item| item.is_enabled()));
-        rt.resolve_popup(Some("open-right")).unwrap();
-        rt.frame(2.0 / 60.0);
-        assert_eq!(rt.state.panes.len(), 1);
-        assert_eq!(rt.state.panes[0].path, "src/review/mod.rs");
-        assert_eq!(rt.state.selected, Some(0), "the main pane keeps its file");
-        assert!(poll_until(&mut rt.state, |s| s.panes[0].patch.is_some()));
-        rt.frame(3.0 / 60.0);
-
-        assert!(rt.popup_menu().is_none());
-        // Another file below the new pane, which has focus.
-        rt.update(|s, _| s.open_beside(0, panes::Place::Below));
-        rt.frame(5.0 / 60.0);
-        assert_eq!(rt.state.panes.len(), 2);
-        let below = rt.state.panes[1].id;
-        assert!(rt.find(&format!("pane/{below}")).is_some());
-        rt.update(|s, _| s.close_pane(below));
-        rt.frame(6.0 / 60.0);
-
-        let id = rt.state.panes[0].id;
-        // Zoom fills the review with one pane; restore brings the others back untouched.
-        let (x, y) = rt.find(&format!("zoom-pane/{id}")).expect("the zoom button");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(6.1 / 60.0);
-        assert_eq!(rt.state.zoomed, Some(id));
-        assert!(rt.find("line/src/review/rules.rs:3/false").is_none(), "the main review is hidden");
-        assert_eq!(rt.state.panes.len(), 1, "zooming closes nothing");
-        let (x, y) = rt.find(&format!("zoom-pane/{id}")).expect("the restore button");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(6.2 / 60.0);
-        assert_eq!(rt.state.zoomed, None);
-        // A click on a diff line in the main review focuses it, and still opens the composer.
-        let (x, y) = rt.find("line/src/review/rules.rs:3/false").expect("added line 3");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(6.5 / 60.0);
-        assert_eq!(rt.state.focused_pane, panes::MAIN);
-        assert!(!rt.state.held().is_empty());
-        let (x, y) = rt.find(&format!("pane/{id}")).expect("the pane");
-        rt.pointer_down(x, y + 60.0);
-        rt.pointer_up(x, y + 60.0);
-        rt.frame(6.8 / 60.0);
-        assert_eq!(rt.state.focused_pane, id, "a click in the pane's body focuses it");
-        let (x, y) = rt.find(&format!("close-pane/{id}")).expect("the pane's close button");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(4.0 / 60.0);
-        assert!(rt.state.panes.is_empty());
-    }
-
     /// Sends a real message to a Claude session working in `ONLYDIFFS_LIVE_REPO`, over its
     /// channel or its Rex pane: `cargo test -- --ignored live_claude_send`.
     #[test]
@@ -1377,7 +2040,7 @@ mod tests {
         let mut state = State::new(String::new());
         state.request(OpenRequest::Folder {
             project: Project::single(root.clone()),
-            path: root.clone(),
+            folder: Place::local(root.clone()),
         });
         assert!(poll_until(&mut state, |s| s.repo.is_some() && s.sessions.is_some()));
         let here = std::path::Path::new(&root);
@@ -1385,7 +2048,7 @@ mod tests {
             .ready_sessions()
             .iter()
             .find(|choice| choice.tie.cwd == here)
-            .map(|choice| choice.tie.pid);
+            .map(|choice| agents::Pick::of(choice));
         assert!(state.target().is_some(), "sessions: {:?}", state.sessions);
         println!("route: {}", state.target().unwrap().route());
         state.compose(LineReference::file("README.md"));
@@ -1431,6 +2094,7 @@ mod tests {
         let pid: u32 = std::env::var("ONLYDIFFS_STALE_PID").unwrap().parse().unwrap();
         let (session_id, block_id) = pane.split_once('/').unwrap();
         let pane = agents::rex::Pane {
+            server: None,
             session_id: session_id.into(),
             block_id: block_id.into(),
         };
@@ -1444,6 +2108,207 @@ mod tests {
         assert!(result.unwrap_err().contains("no longer running"));
     }
 
+    /// Two agents in one folder, in one Rex session: each chip names its agent, and the one
+    /// pressed is where the message goes.
+    #[test]
+    fn agents_sharing_a_folder_are_told_apart_and_one_is_picked() {
+        let mut state = State::new(String::new());
+        agents_on_host_fixture(&mut state);
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.state.target().is_none(), "nothing is picked for the user");
+        assert!(rt.find("session/302692").is_some() && rt.find("session/380041").is_some());
+        let (x, y) = rt.find("session/380041").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        let target = rt.state.target().expect("picked");
+        assert_eq!((target.tie.agent, target.tie.pid), (Agent::Antigravity, 380041));
+        assert_eq!(target.rex.as_ref().and_then(|pane| pane.server.as_deref()), Some("rig"));
+
+        let ready = rt.state.ready_sessions();
+        let names: Vec<_> = ready.iter().map(|choice| view::chip_name(choice, &ready)).collect();
+        assert_eq!(names, ["OpenCode", "Antigravity"]);
+    }
+
+    /// A pick names one process: the same pid as another agent, or on another machine, isn't
+    /// it. It outlives a check that misses its session, and counts again once it's back.
+    #[test]
+    fn a_remembered_pick_is_only_its_own_session_and_waits_while_it_is_missing() {
+        let mut state = State::new(String::new());
+        agents_on_host_fixture(&mut state);
+        let both = state.sessions.clone().unwrap();
+        let pick = agents::Pick { agent: Agent::Antigravity, pid: 380041, host: Some("rig".into()) };
+        state.chosen = Some(pick.clone());
+        assert_eq!(state.target().unwrap().tie.agent, Agent::Antigravity);
+
+        for other in [
+            agents::Pick { agent: Agent::OpenCode, ..pick.clone() },
+            agents::Pick { host: None, ..pick.clone() },
+            agents::Pick { pid: 1, ..pick.clone() },
+        ] {
+            state.chosen = Some(other.clone());
+            assert!(state.target().is_none(), "{other:?} is not a session here");
+        }
+
+        state.chosen = Some(pick.clone());
+        state.session_check.request((), {
+            let opencode = both[..1].to_vec();
+            move |_| opencode
+        });
+        assert!(poll_until(&mut state, |s| s.sessions.as_ref().is_some_and(|found| found.len() == 1)));
+        assert_eq!(state.chosen, Some(pick.clone()), "kept while its session is missing");
+        assert_eq!(state.target().unwrap().tie.agent, Agent::OpenCode, "the only one meanwhile");
+        state.session_check.request((), move |_| both);
+        assert!(poll_until(&mut state, |s| s.sessions.as_ref().is_some_and(|found| found.len() == 2)));
+        assert_eq!(state.target().unwrap().tie.agent, Agent::Antigravity, "and it's back");
+    }
+
+    /// An answer that would leave files out opens the confirmation, and nothing is left out
+    /// until it's accepted; a file kept there stays in the review, confirmed.
+    #[test]
+    fn files_are_left_out_only_once_the_user_accepts_the_list() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        state.settings.groq_api_key = Some("gsk_test".into());
+        let place = state.place().unwrap();
+        let project = state.active_project.clone().unwrap();
+        let answer = skip::Verdicts::from([
+            ("tests/review_rules.rs".to_owned(), skip::Verdict::new(10, "snapshot")),
+            ("src/review/mod.rs".to_owned(), skip::Verdict::new(25, "re-exports")),
+            ("src/review/rules.rs".to_owned(), skip::Verdict::new(90, "the rules")),
+        ]);
+        state.skip_asking = true;
+        state.skip_check.request((), move |_| (project, place, Ok(answer)));
+        assert!(poll_until(&mut state, |s| s.confirm_skips.is_some()));
+        assert!(std::mem::take(&mut state.animate_next), "opened unasked, it animates in");
+        assert!(state.skips.is_empty(), "nothing left out before the user says");
+        let listed: Vec<_> = state.confirm_skips.as_ref().unwrap().files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(listed, ["src/review/mod.rs", "tests/review_rules.rs"]);
+
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let (x, y) = rt.find("confirm-skip-keep/src/review/mod.rs").expect("a Don't ignore for each file");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt.find("confirm-skips-accept").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        let state = &rt.state;
+        assert!(state.confirm_skips.is_none());
+        assert_eq!(state.skips.keys().collect::<Vec<_>>(), ["tests/review_rules.rs"]);
+        let saved = state.verdicts.folder(state.active_project.as_ref().unwrap(), &state.place().unwrap()).unwrap();
+        assert!(saved["tests/review_rules.rs"].ignored());
+        assert!(saved["src/review/mod.rs"].confirmed && !saved["src/review/mod.rs"].ignored(), "kept for review");
+        assert!(!saved["src/review/rules.rs"].confirmed, "never in question");
+        assert!(rt.find("skipped-files").is_none(), "nothing left to confirm, so no row");
+
+        // The palette lists the files to review first, the ignored one last, marked.
+        let files: Vec<_> = palette::items(&rt.state)
+            .into_iter()
+            .filter(|item| item.section == "Changed files")
+            .map(|item| (item.label, item.ignored))
+            .collect();
+        assert_eq!(files.last(), Some(&("tests/review_rules.rs".to_owned(), true)));
+        assert!(files[..files.len() - 1].iter().all(|(_, ignored)| !ignored));
+
+        // Ignored files… lists it again, to take it back.
+        let state = &mut rt.state;
+        state.open_ignored();
+        let confirm = state.confirm_skips.as_ref().expect("the ignored files open");
+        assert!(confirm.ignored);
+        assert_eq!(confirm.files.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["tests/review_rules.rs"]);
+        state.toggle_keep("tests/review_rules.rs");
+        state.accept_skips();
+        assert!(state.skips.is_empty(), "back in the review");
+    }
+
+    /// Listing only changed files leaves out unchanged ones and those that need no review,
+    /// until those are shown; listing all files brings everything back.
+    #[test]
+    fn the_sidebar_lists_only_files_to_review_unless_set_to_all() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        state.all_files = ["README.md", "src/review/rules.rs", "src/review/mod.rs", "tests/review_rules.rs"]
+            .map(str::to_owned)
+            .to_vec();
+        state.skips = skip::Skips::from([("src/review/mod.rs".to_owned(), "re-exports".to_owned())]);
+        let listed = |s: &State| {
+            ["README.md", "src/review/rules.rs", "src/review/mod.rs", "tests/review_rules.rs"]
+                .into_iter()
+                .filter(|path| s.tree.contains(path))
+                .collect::<Vec<_>>()
+        };
+        assert!(!state.settings.show_all_files, "changed files only, by default");
+        state.rebuild_tree();
+        assert_eq!(listed(&state), ["src/review/rules.rs"], "the ignored one and the staged test are out");
+
+        // Staged whole, a file is done and goes; staged partway, it stays.
+        let repo = state.repo.as_mut().unwrap();
+        let mut staged = repo.files.iter().find(|file| file.path == "src/review/rules.rs").unwrap().clone();
+        staged.staged = true;
+        repo.files.retain(|file| file.path != "src/review/rules.rs");
+        repo.files.push(staged.clone());
+        state.rebuild_tree();
+        assert!(listed(&state).is_empty());
+        state.repo.as_mut().unwrap().files.push(onlydiffs_core::contract::FileChange { staged: false, ..staged });
+        state.rebuild_tree();
+        assert_eq!(listed(&state), ["src/review/rules.rs"]);
+        state.toggle_skipped();
+        assert_eq!(listed(&state), ["src/review/rules.rs", "src/review/mod.rs"]);
+        state.toggle_skipped();
+        state.set_show_all_files(true);
+        assert_eq!(listed(&state), ["README.md", "src/review/rules.rs", "src/review/mod.rs", "tests/review_rules.rs"]);
+    }
+
+    /// A file that needs no review is a plain file in the tree, and its folder loses its dot
+    /// when nothing else in it changed, until they're shown; then it's marked, muted, with
+    /// why. An answer about an older change set is dropped.
+    #[test]
+    fn files_that_need_no_review_are_unmarked_until_shown() {
+        use crate::files::{Entry, entry};
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        state.settings.show_all_files = true;
+        state.rebuild_tree();
+        let mark = |s: &State, path: &str| s.tree.get(path).and_then(|node| entry(node).cloned());
+        assert!(matches!(mark(&state, "tests/review_rules.rs"), Some(Entry::Changed { skip: None, .. })));
+        assert_eq!(mark(&state, "tests"), Some(Entry::Holds));
+
+        state.skips = skip::Skips::from([("tests/review_rules.rs".to_owned(), "generated snapshot".to_owned())]);
+        state.rebuild_tree();
+        assert_eq!(mark(&state, "tests/review_rules.rs"), None, "a plain file");
+        assert_eq!(mark(&state, "tests"), None, "nothing to review in it");
+        assert_eq!(mark(&state, "src"), Some(Entry::Holds), "the rest stay marked");
+
+        state.toggle_skipped();
+        assert!(matches!(
+            mark(&state, "tests/review_rules.rs"),
+            Some(Entry::Changed { skip: Some(reason), .. }) if reason == "generated snapshot"
+        ));
+
+        // Saved verdicts mark the files they skip, for their own project and folder only.
+        state.skips.clear();
+        state.settings.groq_api_key = Some("gsk_test".into());
+        let place = state.place().unwrap();
+        let project = state.active_project.clone().unwrap();
+        state.verdicts.add(
+            &project,
+            &place,
+            skip::Verdicts::from([
+                ("tests/review_rules.rs".to_owned(), skip::Verdict { confirmed: true, ..skip::Verdict::new(10, "snapshot") }),
+                ("src/review/mod.rs".to_owned(), skip::Verdict::new(skip::IGNORE_AT_OR_BELOW + 1, "re-exports")),
+            ]),
+        );
+        assert!(state.refresh_skips());
+        assert_eq!(state.skips, skip::Skips::from([("tests/review_rules.rs".to_owned(), "snapshot (score 10)".to_owned())]));
+        state.active_project = Some("another".into());
+        state.refresh_skips();
+        assert!(state.skips.is_empty(), "another project's verdicts don't count here");
+    }
+
     #[test]
     fn with_several_sessions_nothing_is_sent_until_one_is_picked() {
         let mut state = State::new(String::new());
@@ -1454,9 +2319,9 @@ mod tests {
         assert!(!state.sending);
         assert_eq!(
             state.sent,
-            Some(Err("Choose a Claude session first.".into()))
+            Some(Err("Choose an agent session first.".into()))
         );
-        state.chosen = Some(4343);
+        state.chosen = Some(agents::Pick { agent: Agent::Claude, pid: 4343, host: None });
         assert_eq!(state.target().unwrap().tie.pid, 4343);
 
         // One session needs no choice; an unreachable one is never a target.
@@ -1515,7 +2380,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("ascii-wake").is_some());
+        assert!(rt.find("project-picker").is_some());
         assert!(rt.find("project-bar").is_none());
         assert_eq!(rt.state.selected, Some(0));
         let id = rt.state.projects[0].id.clone();

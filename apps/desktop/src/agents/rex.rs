@@ -1,5 +1,6 @@
-//! Coding agents running directly in local Rex panes: finding them, and typing a message
-//! into one. Typing needs nothing from the agent: no channel, no MCP server, no flag.
+//! Coding agents running directly in Rex panes, on this Mac or on a host Rex reaches:
+//! finding them, and typing a message into one. Typing needs nothing from the agent: no
+//! channel, no MCP server, no flag.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,6 +12,8 @@ use super::{find_binary, run_with_timeout};
 
 const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 const TIMEOUT: Duration = Duration::from_secs(3);
+/// A host's Rex server answers over the network, through this Mac's.
+const HOST_TIMEOUT: Duration = Duration::from_secs(8);
 const APP_BINARY: &str = "Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +21,8 @@ pub enum Agent {
     Claude,
     Codex,
     OpenCode,
+    /// Google's Antigravity CLI, `agy`.
+    Antigravity,
 }
 
 impl Agent {
@@ -26,19 +31,24 @@ impl Agent {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
 
-/// A Rex pane, by the IDs Rex gave it.
+/// A Rex pane, by the IDs Rex gave it, and the label of the Rex host it's on: `None` for
+/// this Mac's own server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pane {
+    pub server: Option<String>,
     pub session_id: String,
     pub block_id: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Session {
+    /// The Rex host it runs on, by label; `None` for this Mac.
+    pub server: Option<String>,
     pub agent: Agent,
     pub cwd: PathBuf,
     pub pid: u32,
@@ -80,6 +90,7 @@ struct Block {
 impl Session {
     pub fn pane(&self) -> Pane {
         Pane {
+            server: self.server.clone(),
             session_id: self.session_id.clone(),
             block_id: self.block_id.clone(),
         }
@@ -132,6 +143,7 @@ impl Foreground {
             "claude" => Some(Agent::Claude),
             "codex" => Some(Agent::Codex),
             "opencode" => Some(Agent::OpenCode),
+            "agy" => Some(Agent::Antigravity),
             _ => None,
         }
     }
@@ -145,6 +157,7 @@ fn detected(session: &RexSession, block: Block, process: Process) -> Option<Sess
     let agent = foreground.agent()?;
     let cwd = foreground.cwd.filter(|cwd| cwd.is_absolute())?;
     Some(Session {
+        server: None,
         agent,
         cwd,
         pid: foreground.pid,
@@ -155,22 +168,30 @@ fn detected(session: &RexSession, block: Block, process: Process) -> Option<Sess
     })
 }
 
-async fn rex_json<T: DeserializeOwned>(binary: &Path, args: &[&str]) -> Result<T, String> {
-    let output = rex_command(binary, args).await?;
+async fn rex_json<T: DeserializeOwned>(
+    binary: &Path,
+    server: Option<&str>,
+    args: &[&str],
+) -> Result<T, String> {
+    let output = rex_command(binary, server, args).await?;
     serde_json::from_slice(&output)
         .map_err(|error| format!("Rex {} returned invalid JSON: {error}", args.join(" ")))
 }
 
-async fn rex_command(binary: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+/// Runs `rex` against this Mac's server, or with `server` against a host's, by its label.
+async fn rex_command(binary: &Path, server: Option<&str>, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut command = Command::new(binary);
+    if let Some(server) = server {
+        command.args(["-S", server]);
+    }
     command
-        .args(["--autostart=false", "--timeout=2s"])
+        .args(["--autostart=false", if server.is_some() { "--timeout=6s" } else { "--timeout=2s" }])
         .args(args)
         .env_remove("REX_SERVER")
         .env_remove("REX_SESSION")
         .env_remove("REX_BLOCK")
         .env_remove("REX_CLIENT");
-    run_with_timeout(command, TIMEOUT)
+    run_with_timeout(command, if server.is_some() { HOST_TIMEOUT } else { TIMEOUT })
         .await
         .map_err(|error| format!("Rex {}: {error}", args.first().unwrap_or(&"")))
 }
@@ -194,7 +215,51 @@ fn rex_binary() -> Result<PathBuf, String> {
 /// List recognized foreground agents without starting Rex or inspecting pane
 /// contents. A pane that goes away while being inspected is skipped.
 pub async fn discover() -> Result<Vec<Session>, String> {
-    discover_with(&rex_binary()?).await
+    discover_with(&rex_binary()?, None).await
+}
+
+/// The agents in Rex panes on the SSH host `alias`, asked of the Rex server there.
+pub async fn discover_on(alias: &str) -> Result<Vec<Session>, String> {
+    let binary = rex_binary()?;
+    let hosts: Hosts = rex_json(&binary, None, &["hosts", "--json"]).await?;
+    let label = rex_host(&hosts.hosts, alias)
+        .ok_or_else(|| format!("Rex has no host for {alias}. Add it with `rex hosts add`."))?;
+    discover_with(&binary, Some(label)).await
+}
+
+#[derive(Deserialize)]
+struct Hosts {
+    #[serde(default)]
+    hosts: Vec<HostEntry>,
+}
+
+#[derive(Deserialize)]
+struct HostEntry {
+    host: RexHost,
+}
+
+#[derive(Deserialize)]
+struct RexHost {
+    label: String,
+    #[serde(default)]
+    endpoints: Vec<String>,
+}
+
+/// The label of the Rex host that is the SSH host `alias`: the one labelled the same, else
+/// one Rex reaches over SSH at that name, with or without its user.
+fn rex_host<'a>(hosts: &'a [HostEntry], alias: &str) -> Option<&'a str> {
+    let reaches = |host: &RexHost| {
+        host.endpoints.iter().filter_map(|endpoint| endpoint.strip_prefix("ssh://")).any(|target| {
+            let target = target.trim_end_matches('/');
+            target == alias || target.rsplit_once('@').is_some_and(|(_, name)| name == alias)
+        })
+    };
+    let hosts = hosts.iter().map(|entry| &entry.host);
+    hosts
+        .clone()
+        .find(|host| host.label == alias)
+        .or_else(|| hosts.clone().find(|host| reaches(host)))
+        .map(|host| host.label.as_str())
 }
 
 #[derive(Deserialize)]
@@ -244,6 +309,7 @@ pub async fn send(pane: &Pane, agent: Agent, pid: u32, message: &str) -> Result<
         return Err("The message is empty.".into());
     }
     let binary = rex_binary()?;
+    let server = pane.server.as_deref();
     let target = ["-s", pane.session_id.as_str(), "-b", pane.block_id.as_str()];
     let call = |method: &'static str| {
         let mut args = vec!["block", "call"];
@@ -251,7 +317,7 @@ pub async fn send(pane: &Pane, agent: Agent, pid: u32, message: &str) -> Result<
         args.push(method);
         args
     };
-    let process: Process = rex_json(&binary, &call("process"))
+    let process: Process = rex_json(&binary, server, &call("process"))
         .await
         .map_err(|error| {
             // Exit status 3: Rex found no such pane.
@@ -261,7 +327,7 @@ pub async fn send(pane: &Pane, agent: Agent, pid: u32, message: &str) -> Result<
                 error
             }
         })?;
-    let statuses: Statuses = rex_json(&binary, &call("program_status")).await?;
+    let statuses: Statuses = rex_json(&binary, server, &call("program_status")).await?;
     if let Some(refusal) = refusal(agent, &process, &statuses, pid) {
         return Err(refusal);
     }
@@ -274,22 +340,23 @@ pub async fn send(pane: &Pane, agent: Agent, pid: u32, message: &str) -> Result<
     })
     .to_string();
     let _: serde_json::Value =
-        rex_json(&binary, &["api", "call", "block.event", paste.as_str()]).await?;
+        rex_json(&binary, server, &["api", "call", "block.event", paste.as_str()]).await?;
     let mut enter = vec!["send-key"];
     enter.extend(target);
     enter.push("enter");
-    rex_command(&binary, &enter)
+    rex_command(&binary, server, &enter)
         .await
         .map(drop)
 }
 
-async fn discover_with(binary: &Path) -> Result<Vec<Session>, String> {
-    let server: Server = rex_json(binary, &["server", "status", "--json"]).await?;
-    let sessions: Sessions = rex_json(binary, &["ls", "--json"]).await?;
+async fn discover_with(binary: &Path, label: Option<&str>) -> Result<Vec<Session>, String> {
+    let server: Server = rex_json(binary, label, &["server", "status", "--json"]).await?;
+    let sessions: Sessions = rex_json(binary, label, &["ls", "--json"]).await?;
     let mut found = Vec::new();
     for session in sessions.sessions {
         let blocks: Blocks = rex_json(
             binary,
+            label,
             &["block", "ls", "-s", &session.session_id, "--json"],
         )
         .await?;
@@ -299,6 +366,7 @@ async fn discover_with(binary: &Path) -> Result<Vec<Session>, String> {
             }
             let process = rex_json(
                 binary,
+                label,
                 &[
                     "block",
                     "call",
@@ -311,8 +379,9 @@ async fn discover_with(binary: &Path) -> Result<Vec<Session>, String> {
             )
             .await;
             if let Ok(process) = process
-                && let Some(session) = detected(&session, block, process)
+                && let Some(mut session) = detected(&session, block, process)
             {
+                session.server = label.map(str::to_owned);
                 found.push(session);
             }
         }
@@ -338,6 +407,10 @@ mod tests {
             (
                 r#"{"pid":7,"name":"opencode","argv0":"/bin/opencode"}"#,
                 Some(Agent::OpenCode),
+            ),
+            (
+                r#"{"pid":7,"name":"agy","path":"/home/me/.local/bin/agy","invoked_path":"/home/me/.local/bin/agy","argv0":"agy"}"#,
+                Some(Agent::Antigravity),
             ),
             (
                 r#"{"pid":7,"name":"node","script":"/project/codex.js"}"#,
@@ -402,6 +475,26 @@ mod tests {
         // A child record being blocked doesn't block the agent itself.
         let child = statuses(r#"{"records":[{"state":"idle"},{"id":"build","state":"blocked"}]}"#);
         assert_eq!(refusal(Agent::Claude, &claude, &child, 7), None);
+    }
+
+    #[test]
+    fn an_ssh_host_is_found_among_rexs_hosts_by_label_then_by_where_it_points() {
+        let hosts: Hosts = serde_json::from_str(
+            r#"{"hosts":[
+                {"host":{"label":"studio","endpoints":["ssh://me@studio.lan"]},"from":"home"},
+                {"host":{"label":"box","endpoints":["ssh:\/\/me@build-box"]},"from":"home"},
+                {"host":{"label":"me@rig","endpoints":["ssh://me@rig"]},"from":"home"},
+                {"host":{"label":"rig","endpoints":["ssh://me@rig"]},"from":"home"}
+            ]}"#,
+        )
+        .unwrap();
+        let find = |alias| rex_host(&hosts.hosts, alias);
+        assert_eq!(find("rig"), Some("rig"), "the same label first");
+        assert_eq!(find("me@rig"), Some("me@rig"));
+        assert_eq!(find("me@build-box"), Some("box"), "by its endpoint");
+        assert_eq!(find("build-box"), Some("box"), "by its endpoint, without the user");
+        assert_eq!(find("studio"), Some("studio"));
+        assert_eq!(find("elsewhere"), None);
     }
 
     #[test]

@@ -48,6 +48,7 @@ pub struct FullFileContents {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoDiff {
+    /// The repository root as its own machine writes it, never prefixed with a host.
     pub repo_path: String,
     pub branch: String,
     pub head: String,

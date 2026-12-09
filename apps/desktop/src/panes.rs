@@ -3,7 +3,6 @@
 //! is a binary tree of rune-kit `SplitPane`s whose leaves are panes; the main review is leaf 0.
 //! Each pane follows its file by id, reloading with the repository.
 
-use std::path::Path;
 
 use rune::{Latest, PopupItem, PopupMenu, Tx};
 use rune_kit::SplitAxis;
@@ -188,13 +187,18 @@ impl State {
         self.layout.set_ratio(split, ratio);
     }
 
+    #[cfg(test)]
+    pub fn layout_contains_only_main(&self) -> bool {
+        matches!(self.layout, Node::Leaf(MAIN))
+    }
+
     /// Clicking in a pane focuses it, so the next split happens there.
     pub fn focus_pane(&mut self, id: u64) {
         self.focused_pane = id;
     }
 
     fn load_pane(&self, tab: &mut DiffPane) {
-        let Some(repo) = &self.repo else { return };
+        let (Some(repo), Some(place)) = (&self.repo, self.place()) else { return };
         let Some(file) = crate::accept::follow(&repo.files, &tab.file_id, &tab.path).cloned() else {
             tab.gone = true;
             return;
@@ -202,9 +206,7 @@ impl State {
         tab.gone = false;
         tab.file_id = file.id.clone();
         tab.path = file.path.clone();
-        tab.loads.request((repo.repo_path.clone(), file), |(root, file)| {
-            review::load_patch(Path::new(&root), &file)
-        });
+        tab.loads.request((place, file), |(place, file)| review::load_patch(&place, &file));
     }
 
     /// After the repository is read again: every pane reloads its file, or says it's gone.

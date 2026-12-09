@@ -15,12 +15,14 @@ onlydiffs projects remove-folder PROJECT FOLDER
 onlydiffs projects rename PROJECT NEW_NAME
 onlydiffs projects remove PROJECT
 onlydiffs sessions [FOLDER ...]
-onlydiffs rex-sessions
+onlydiffs rex-sessions [HOST]
+onlydiffs skips FOLDER
 onlydiffs check-update
 
 PROJECT is a project ID or an unambiguous name. Removing a project or folder never touches the folders on disk.
-`sessions` lists the Claude Code sessions working in FOLDERs, or every reachable one when none are given.
-`rex-sessions` lists Claude Code, Codex and OpenCode running directly in local Rex panes.
+`sessions` lists the agent sessions working in FOLDERs, or every reachable one here when none are given. A FOLDER on an SSH host is written HOST:PATH; it is looked for in the Rex panes there.
+`rex-sessions` lists Claude Code, Codex, OpenCode and Antigravity (`agy`) running directly in Rex panes here, or on HOST through Rex.
+`skips` asks Groq, with the key from Settings, to score every changed file in FOLDER (HOST:PATH on a host) for review, without saving the verdicts.
 `check-update` says whether a newer release is out, without installing it.";
 
 pub fn run(args: Vec<String>) -> Option<i32> {
@@ -32,13 +34,14 @@ pub fn run(args: Vec<String>) -> Option<i32> {
         return Some(crate::update::check_from_cli());
     }
     if args.first().map(String::as_str) == Some("sessions") {
-        let folders: Vec<_> = args[1..].iter().map(std::path::PathBuf::from).collect();
+        let folders: Vec<_> = args[1..].iter().map(|folder| place(folder)).collect();
         let choices = review::runtime().block_on(crate::agents::session_choices(&folders));
         let list: Vec<Value> = choices
             .into_iter()
-            .filter(|choice| choice.tie.agent == crate::Agent::Claude)
             .map(|choice| {
                 json!({
+                    "agent": choice.tie.agent.name(),
+                    "host": choice.tie.host,
                     "pid": choice.tie.pid,
                     "cwd": choice.tie.cwd,
                     "name": choice.tie.title,
@@ -52,9 +55,58 @@ pub fn run(args: Vec<String>) -> Option<i32> {
         println!("{}", Value::Array(list));
         return Some(0);
     }
+    if let [command, folder] = args.as_slice()
+        && command == "skips"
+    {
+        let key = crate::settings::Settings::path()
+            .map(|path| crate::settings::Settings::load(&path))
+            .and_then(|settings| settings.groq_api_key);
+        let Some(key) = key else {
+            println!("{}", json!({ "error": "No Groq API key in Settings." }));
+            return Some(1);
+        };
+        let folder = place(folder);
+        let root = match &folder.host {
+            None => review::resolve(&folder.root),
+            Some(host) => review::runtime()
+                .block_on(review::resolve_remote(host, &folder.root))
+                .map_err(|error| error.message().to_owned()),
+        };
+        let result = root.map(|root| review::Place { host: folder.host.clone(), root }).and_then(|place| {
+            let repo = review::load_repo(&place)?;
+            let all = review::list_files(&place)?;
+            let ask = crate::skip::Ask::new_files("", &place, &repo, &all, &Default::default());
+            let started = std::time::Instant::now();
+            let verdicts = review::runtime().block_on(crate::skip::judge(&key, &ask))?;
+            Ok((ask.files.len(), verdicts, started.elapsed()))
+        });
+        return Some(match result {
+            Ok((changed, verdicts, took)) => {
+                let mut scored: Vec<_> = verdicts.into_iter().collect();
+                scored.sort_by(|a, b| a.1.score.cmp(&b.1.score).then_with(|| a.0.cmp(&b.0)));
+                let files: Vec<Value> = scored
+                    .into_iter()
+                    .map(|(path, verdict)| {
+                        json!({ "path": path, "score": verdict.score, "below_cutoff": verdict.below_cutoff(), "reason": verdict.reason })
+                    })
+                    .collect();
+                println!("{}", json!({ "changed": changed, "seconds": took.as_secs_f64(), "files": files }));
+                0
+            }
+            Err(error) => {
+                println!("{}", json!({ "error": error }));
+                1
+            }
+        });
+    }
     if args.first().map(String::as_str) == Some("rex-sessions") {
         return Some(
-            match review::runtime().block_on(crate::agents::rex::discover()) {
+            match review::runtime().block_on(async {
+                match args.get(1) {
+                    Some(host) => crate::agents::rex::discover_on(host).await,
+                    None => crate::agents::rex::discover().await,
+                }
+            }) {
                 Ok(sessions) => {
                     let list: Vec<Value> = sessions
                         .into_iter()
@@ -122,6 +174,7 @@ fn command(store: &Projects, args: &[String]) -> Result<Value, String> {
             value(
                 store
                     .edit(selector, |project| {
+                        let root = review::Place::local(root);
                         if !project.folders.contains(&root) {
                             project.folders.push(root);
                         }
@@ -138,7 +191,10 @@ fn command(store: &Projects, args: &[String]) -> Result<Value, String> {
                         let index = project
                             .folders
                             .iter()
-                            .position(|folder| folder == path || resolved.as_ref() == Some(folder))
+                            .position(|folder| {
+                                folder.host.is_none()
+                                    && (folder.root == *path || resolved.as_ref() == Some(&folder.root))
+                            })
                             .ok_or_else(|| {
                                 io::Error::other(format!("Folder is not in the project: {path}"))
                             })?;
@@ -163,5 +219,15 @@ fn command(store: &Projects, args: &[String]) -> Result<Value, String> {
         ),
         ("remove", [selector]) => value(store.remove(selector).map_err(bad)?),
         _ => Err(format!("Invalid project command.\n{USAGE}")),
+    }
+}
+
+/// A folder as the CLI is given it: `HOST:PATH` on an SSH host, anything else here.
+fn place(folder: &str) -> review::Place {
+    match folder.split_once(':') {
+        Some((host, path)) if !host.is_empty() && !host.contains('/') && path.starts_with(['/', '~']) => {
+            review::Place { host: Some(host.to_owned()), root: path.to_owned() }
+        }
+        _ => review::Place::local(folder.to_owned()),
     }
 }

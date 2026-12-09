@@ -1,5 +1,6 @@
 //! Projects: a name and one or more Git folders, kept in one JSON file that the app and
-//! the `projects` CLI share.
+//! the `projects` CLI share. Each folder is on this machine or on an SSH host, so one
+//! project can span several machines.
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -8,29 +9,76 @@ use std::path::{Path, PathBuf};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
-const FILE: &str = "rune-projects.json";
-const LOCK: &str = "rune-projects.lock";
+use crate::review::Place;
+
+const FILE: &str = "projects.json";
+const LOCK: &str = "projects.lock";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Stored")]
 pub struct Project {
     pub id: String,
     pub name: String,
-    pub folders: Vec<String>,
+    pub folders: Vec<Place>,
+    /// When the app last opened it, in milliseconds since the epoch; 0 if never.
+    pub opened: u64,
+    /// The agent session last picked to take its messages, picked again on opening while
+    /// it is still running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::agents::Pick>,
+}
+
+/// A project as the file holds it. Projects saved before folders had their own hosts name
+/// one `host` for all of them.
+#[derive(Deserialize)]
+struct Stored {
+    id: String,
+    name: String,
+    folders: Vec<Place>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    opened: u64,
+    #[serde(default)]
+    agent: Option<crate::agents::Pick>,
+}
+
+impl From<Stored> for Project {
+    fn from(stored: Stored) -> Self {
+        let folders = stored
+            .folders
+            .into_iter()
+            .map(|folder| Place { host: folder.host.or_else(|| stored.host.clone()), root: folder.root })
+            .collect();
+        Self { id: stored.id, name: stored.name, folders, opened: stored.opened, agent: stored.agent }
+    }
 }
 
 impl Project {
     /// A project of one folder, named after it.
     pub fn single(root: String) -> Self {
+        Self::at(Place::local(root))
+    }
+
+    /// A project of the one folder `folder`, named after it.
+    pub fn at(folder: Place) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
-            name: folder_name(&root).to_owned(),
-            folders: vec![root],
+            name: folder_name(&folder.root).to_owned(),
+            folders: vec![folder],
+            opened: 0,
+            agent: None,
         }
     }
 
+    /// A project of one folder on SSH host `host`.
+    pub fn remote(host: String, root: String) -> Self {
+        Self::at(Place { host: Some(host), root })
+    }
+
     /// A project of `folders`, named `name` or, when that is blank, after its first folder.
-    pub fn named(name: &str, folders: Vec<String>) -> Option<Self> {
-        let mut project = Self::single(folders.first()?.clone());
+    pub fn named(name: &str, folders: Vec<Place>) -> Option<Self> {
+        let mut project = Self::at(folders.first()?.clone());
         if !name.trim().is_empty() {
             project.name = name.trim().to_owned();
         }
@@ -41,7 +89,7 @@ impl Project {
     pub fn from_paths(name: &str, paths: &[String]) -> Result<Self, String> {
         let mut roots = Vec::new();
         for path in paths {
-            let root = crate::review::resolve(path)?;
+            let root = Place::local(crate::review::resolve(path)?);
             if !roots.contains(&root) {
                 roots.push(root);
             }
@@ -70,6 +118,21 @@ fn find(projects: &[Project], selector: &str) -> io::Result<usize> {
     Ok(index)
 }
 
+/// The `count` projects opened most recently, newest first; never-opened ones go last, in
+/// the order they were added.
+pub fn recent(projects: &[Project], count: usize) -> Vec<&Project> {
+    let mut sorted: Vec<&Project> = projects.iter().collect();
+    sorted.sort_by_key(|project| std::cmp::Reverse(project.opened));
+    sorted.truncate(count);
+    sorted
+}
+
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
 pub fn folder_name(path: &str) -> &str {
     Path::new(path)
         .file_name()
@@ -84,12 +147,12 @@ pub struct Projects {
 
 impl Projects {
     pub fn current() -> Option<Self> {
-        let dir = std::env::var_os("ONLYDIFFS_STATE_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".onlydiffs"))
-            })?;
-        Some(Self { dir })
+        let dir = std::env::var_os("ONLYDIFFS_STATE_DIR").map(PathBuf::from);
+        // Tests open and create projects; without a state directory of their own they keep
+        // none, rather than writing into the real one.
+        #[cfg(not(test))]
+        let dir = dir.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".onlydiffs")));
+        Some(Self { dir: dir? })
     }
 
     pub fn list(&self) -> Vec<Project> {
@@ -97,13 +160,15 @@ impl Projects {
     }
 
     /// The saved projects, each with only the folders that still exist; a project with
-    /// none left is hidden but kept, in case its disk comes back.
+    /// none left is hidden but kept, in case its disk comes back. A host's folders can't
+    /// be checked from here, so they are all listed.
     pub fn try_list(&self) -> io::Result<Vec<Project>> {
         Ok(self
             .saved()?
             .into_iter()
             .filter_map(|mut project| {
-                project.folders.retain(|path| Path::new(path).is_dir());
+                // A host's folders can't be checked from here; they stay.
+                project.folders.retain(|folder| folder.host.is_some() || Path::new(&folder.root).is_dir());
                 (!project.folders.is_empty()).then_some(project)
             })
             .collect())
@@ -203,7 +268,7 @@ mod tests {
     fn projects_are_saved_edited_and_removed() {
         let (_temp, store, a, b) = store();
         assert!(store.list().is_empty());
-        let project = Project::named("Work", vec![a.clone(), b.clone()]).unwrap();
+        let project = Project::named("Work", vec![Place::local(&*a), Place::local(&*b)]).unwrap();
         store.remember(&project).unwrap();
         store.remember(&project).unwrap();
         assert_eq!(store.list(), [project.clone()]);
@@ -218,22 +283,101 @@ mod tests {
         assert_eq!(store.list()[0].name, "Play");
 
         let removed = store.remove(&project.id).unwrap();
-        assert_eq!(removed.folders, [a.clone(), b]);
+        assert_eq!(removed.folders, [Place::local(&*a), Place::local(b)]);
         assert!(store.list().is_empty());
         assert!(Path::new(&a).is_dir(), "the folder itself stays");
         assert!(store.remove("Play").is_err());
     }
 
     #[test]
+    fn a_hosts_folders_are_kept_though_they_are_not_on_this_machine() {
+        let (_temp, store, _, _) = store();
+        let project = Project::remote("build-box".into(), "/srv/app".into());
+        store.remember(&project).unwrap();
+        assert_eq!(store.list(), [project]);
+        let saved = std::fs::read_to_string(store.dir.join(FILE)).unwrap();
+        assert!(saved.contains("\"host\": \"build-box\""), "{saved}");
+    }
+
+    #[test]
+    fn one_project_keeps_folders_from_several_machines() {
+        let (_temp, store, a, _) = store();
+        let folders = vec![
+            Place::local(&*a),
+            Place { host: Some("build-box".into()), root: "/srv/api".into() },
+            Place { host: Some("gpu-box".into()), root: "/home/me/model".into() },
+        ];
+        let project = Project::named("Everywhere", folders.clone()).unwrap();
+        store.remember(&project).unwrap();
+        assert_eq!(store.list()[0].folders, folders);
+        let saved = std::fs::read_to_string(store.dir.join(FILE)).unwrap();
+        assert!(saved.contains(&format!("\"{a}\"")), "a local folder is a plain path: {saved}");
+    }
+
+    #[test]
+    fn a_file_with_one_host_for_the_whole_project_puts_every_folder_there() {
+        let (_temp, store, _, _) = store();
+        std::fs::create_dir_all(&store.dir).unwrap();
+        std::fs::write(
+            store.dir.join(FILE),
+            r#"[{"id": "1", "name": "api", "folders": ["/srv/api", "/srv/web"], "host": "build-box"}]"#,
+        )
+        .unwrap();
+        let host = Some("build-box".to_owned());
+        assert_eq!(
+            store.list()[0].folders,
+            [Place { host: host.clone(), root: "/srv/api".into() }, Place { host, root: "/srv/web".into() }]
+        );
+    }
+
+    #[test]
+    fn a_project_on_this_machine_is_saved_without_a_host() {
+        let (_temp, store, a, _) = store();
+        store.remember(&Project::single(a)).unwrap();
+        let saved = std::fs::read_to_string(store.dir.join(FILE)).unwrap();
+        assert!(!saved.contains("host"), "{saved}");
+    }
+
+    #[test]
+    fn a_projects_picked_session_is_kept_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Projects { dir: dir.path().to_owned() };
+        let project = Project::remote("rig".into(), "/home/me/app".into());
+        store.remember(&project).unwrap();
+        let file = || std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(!file().contains("agent"), "nothing picked, nothing written");
+
+        let pick = crate::agents::Pick { agent: crate::Agent::Antigravity, pid: 380041, host: Some("rig".into()) };
+        store
+            .edit(&project.id, |saved| {
+                saved.agent = Some(pick.clone());
+                Ok(())
+            })
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&file()).unwrap();
+        assert_eq!(saved[0]["agent"], serde_json::json!({"agent": "antigravity", "pid": 380041, "host": "rig"}));
+        assert_eq!(store.list()[0].agent, Some(pick));
+    }
+
+    #[test]
+    fn the_most_recently_opened_come_first_and_the_rest_are_left_out() {
+        let project = |name: &str, opened| Project { opened, ..Project::single(format!("/{name}")) };
+        let projects =
+            [project("a", 0), project("b", 30), project("c", 10), project("d", 0), project("e", 20)];
+        let names: Vec<_> = recent(&projects, 4).iter().map(|project| project.name.as_str()).collect();
+        assert_eq!(names, ["b", "e", "c", "a"]);
+    }
+
+    #[test]
     fn a_missing_folder_is_hidden_not_forgotten() {
         let (_temp, store, a, b) = store();
         store
-            .remember(&Project::named("", vec![a.clone(), b.clone()]).unwrap())
+            .remember(&Project::named("", vec![Place::local(&*a), Place::local(&*b)]).unwrap())
             .unwrap();
         std::fs::remove_dir(&b).unwrap();
-        assert_eq!(store.list()[0].folders, [a.clone()]);
+        assert_eq!(store.list()[0].folders, [Place::local(&*a)]);
         assert_eq!(store.list()[0].name, "a");
         std::fs::create_dir(&b).unwrap();
-        assert_eq!(store.list()[0].folders, [a, b]);
+        assert_eq!(store.list()[0].folders, [Place::local(a), Place::local(b)]);
     }
 }

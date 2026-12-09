@@ -2,7 +2,8 @@ use onlydiffs_core::contract::{ChangeStatus, FileChange};
 use rune::color::hex;
 use rune::tok::type_;
 use rune::{
-    Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, col, el, icon, rich, row, text, text_input,
+    Color, Curve, Cx, Easing, El, GrowthSpec, ScrollSpec, TextStyle, Transition, col, el, icon, rich, row,
+    text, text_input,
 };
 
 use crate::State;
@@ -17,11 +18,12 @@ const ROW_HEIGHT: f32 = 19.0;
 const FILE_ROW_HEIGHT: f32 = 23.0;
 const PROJECT_BAR_HEIGHT: f32 = 34.0;
 const SIDEBAR_WIDTH: f32 = 216.0;
+/// How many projects the home page lists; the rest are a ⌘K away.
+const RECENT_PROJECTS: usize = 5;
 const PANEL_RADIUS: f32 = 8.0;
 const PANEL_INSET: f32 = 6.0;
 const SMALL: TextStyle = TextStyle::new(11.0, 500.0);
 const CODE: TextStyle = TextStyle::new(12.0, 400.0).mono();
-const FILE_ICON: TextStyle = TextStyle::new(13.0, 400.0).mono();
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -136,6 +138,539 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(screen)
         .children(s.palette.as_ref().map(|open| command_palette(s, open, Palette::of(s))))
         .children(s.commit_dialog.as_ref().map(|dialog| commit_dialog(s, dialog, Palette::of(s))))
+        .children(s.host_key.as_ref().map(|ask| host_key_dialog(ask, Palette::of(s))))
+        .children(s.ssh_prompt.as_ref().map(|prompt| ssh_prompt_dialog(s, prompt, Palette::of(s))))
+        .children(s.new_project.as_ref().map(|dialog| new_project_dialog(dialog, Palette::of(s))))
+        .children(s.confirm_skips.as_ref().map(|confirm| confirm_skips_dialog(confirm, Palette::of(s))))
+        // After New Project, which can open it on top of itself.
+        .children(s.add_host.as_ref().map(|add| add_host_dialog(add, Palette::of(s))))
+}
+
+/// A one-line text field in the app's style.
+fn field(
+    edit: &rune::TextEdit,
+    key: &str,
+    name: &str,
+    placeholder: &str,
+    p: Palette,
+    on_edit: fn(&mut State) -> &mut rune::TextEdit,
+) -> El {
+    text_input(edit, CODE)
+        .key(key)
+        .label(name)
+        .placeholder(placeholder, p.muted)
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .focus_ring(1.0, 1.0, p.accent)
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .px(7.0)
+        .py(4.0)
+        .radius(4.0)
+        .fill(p.input)
+        .on_edit(on_edit)
+}
+
+/// A dialog over the dimmed window: a title, an optional line of explanation, a body, and
+/// buttons along the bottom right. Escape and a press outside call `close`; focus stays
+/// inside while it's open. The panel is keyed `key`, the dimmed window `{key}-scrim`.
+struct Modal {
+    key: String,
+    title: String,
+    close: fn(&mut State),
+    width: f32,
+    note: Option<String>,
+    body: Vec<El>,
+    actions: Vec<El>,
+}
+
+impl Modal {
+    fn new(key: &str, title: impl Into<String>, close: fn(&mut State)) -> Self {
+        Self { key: key.into(), title: title.into(), close, width: 420.0, note: None, body: Vec::new(), actions: Vec::new() }
+    }
+
+    fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Muted text under the title, wrapped to the panel.
+    fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    fn child(mut self, child: El) -> Self {
+        self.body.push(child);
+        self
+    }
+
+    fn children(mut self, children: impl IntoIterator<Item = El>) -> Self {
+        self.body.extend(children);
+        self
+    }
+
+    /// A button in the bottom row; the main one goes last.
+    fn action(mut self, action: El) -> Self {
+        self.actions.push(action);
+        self
+    }
+
+    fn build(self, p: Palette) -> El {
+        let panel = col()
+            .key(self.key.clone())
+            .role("dialog")
+            .label(self.title.clone())
+            .w(self.width)
+            .px(14.0)
+            .py(14.0)
+            .gap(10.0)
+            .radius(PANEL_RADIUS)
+            .fill(p.surface)
+            .border(1.0, p.border)
+            .modal(true, self.close)
+            .child(text(self.title).font(type_::LABEL).color(p.text))
+            .children(self.note.map(|note| label(note, p.muted).wrap()))
+            .children(self.body)
+            .children((!self.actions.is_empty()).then(|| {
+                row().w_full().gap(6.0).center_y().child(el().grow(1.0)).children(self.actions)
+            }));
+        scrim(&format!("{}-scrim", self.key), panel)
+    }
+}
+
+/// New Project: a title, then one or more Git folders, each typed or chosen.
+fn new_project_dialog(dialog: &crate::new_project::NewProject, p: Palette) -> El {
+    let title = text_input(&dialog.title, type_::LABEL)
+        .key("new-project-title")
+        .label("Title")
+        .placeholder("Defaults to the first folder's name", p.muted)
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .focus_ring(1.0, 1.0, p.accent)
+        .autofocus()
+        .single_line()
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(4.0)
+        .fill(p.input)
+        .on_edit(|s: &mut State| &mut s.new_project.as_mut().expect("the dialog is open").title)
+        .on_submit(|s: &mut State, _| s.create_project());
+    let several = dialog.folders.len() > 1;
+    let folders = dialog.folders.iter().enumerate().map(|(index, folder)| {
+        let local = folder.host.is_none();
+        let machine = row()
+            .key(format!("new-project-machine/{index}"))
+            .role("button")
+            .label(format!("Machine for folder {}", index + 1))
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.0, 1.0, p.accent)
+            .h(CONTROL_HEIGHT)
+            .w(112.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(4.0)
+            .center_y()
+            .fill(p.input)
+            .hover(p.hover)
+            .child(icon(if local { &crate::icons::LAPTOP } else { &crate::icons::SERVER }, 12.0).color(p.muted))
+            .child(
+                text(folder.host.clone().unwrap_or_else(|| "This Mac".into()))
+                    .font(SMALL)
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(icon(&crate::icons::CHEVRON_DOWN, 10.0).color(p.muted))
+            .on_press_tx(move |s: &mut State, tx| s.choose_folder_machine(index, tx));
+        let field = text_input(&folder.path, CODE)
+            .key(format!("new-project-folder/{index}"))
+            .label(format!("Folder {}", index + 1))
+            .placeholder(if local { "/path/to/repository" } else { "~/code/app" }, p.muted)
+            .color(p.text)
+            .caret(p.text, p.selection)
+            .focus_ring(1.0, 1.0, p.accent)
+            .single_line()
+            .grow(1.0)
+            .min_w(0.0)
+            .px(8.0)
+            .py(5.0)
+            .radius(4.0)
+            .fill(p.input)
+            .on_edit(move |s: &mut State| &mut s.new_project.as_mut().expect("the dialog is open").folders[index].path)
+            .on_submit(|s: &mut State, _| s.create_project());
+        let choose = el()
+            .key(format!("new-project-choose/{index}"))
+            .role("button")
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.0, 1.0, p.accent)
+            .h(CONTROL_HEIGHT)
+            .px(8.0)
+            .radius(4.0)
+            .center()
+            .fill(p.input)
+            .hover(p.hover)
+            .child(text("Choose…").font(SMALL).color(p.text))
+            .on_press_tx(move |s: &mut State, tx| s.choose_project_folder(index, tx));
+        let remove = el()
+            .key(format!("new-project-remove/{index}"))
+            .role("button")
+            .label(format!("Remove folder {}", index + 1))
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.0, 1.0, p.accent)
+            .w(CONTROL_HEIGHT)
+            .h(CONTROL_HEIGHT)
+            .radius(4.0)
+            .center()
+            .hover(p.hover)
+            .child(icon(&crate::icons::XMARK, 12.0).color(p.muted))
+            .on_press(move |s: &mut State| s.remove_project_folder(index));
+        row()
+            .w_full()
+            .gap(5.0)
+            .center_y()
+            .child(machine)
+            .child(field)
+            // The system's folder picker only sees this Mac.
+            .children(local.then_some(choose))
+            .children(several.then_some(remove))
+    });
+    let add_folder = row()
+        .key("new-project-add-folder")
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(6.0)
+        .gap(6.0)
+        .radius(4.0)
+        .center_y()
+        .hover(p.hover)
+        .child(icon(&crate::icons::PLUS, 12.0).color(p.accent))
+        .child(label("Add another folder", p.accent))
+        .on_press(State::add_project_folder);
+    Modal::new("new-project-dialog", "New Project", State::close_new_project)
+        .width(560.0)
+        .child(col().w_full().gap(4.0).child(label("Title", p.muted)).child(title))
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(label(if several { "Folders" } else { "Folder" }, p.muted))
+                .children(folders)
+                .child(row().child(add_folder)),
+        )
+        .children(dialog.error.clone().map(|error| label(error, p.removed).key("new-project-error").wrap()))
+        .action(button("new-project-cancel", "Cancel", ButtonStyle::Plain, p, State::close_new_project))
+        .action(primary("new-project-create", "Create", p, State::create_project))
+        .build(p)
+}
+
+/// New Remote Host: the address to save, as an alias or the ssh command used to reach it.
+/// The files the model would leave out of the review, for the user to confirm: each can be
+/// kept for review, and Accept confirms the list.
+fn confirm_skips_dialog(confirm: &crate::skip::Confirm, p: Palette) -> El {
+    let count = confirm.files.len();
+    let kept = confirm.keep.len();
+    let rows = confirm.files.iter().map(|(path, verdict)| {
+        let keep = confirm.keep.contains(path);
+        let toggled = path.clone();
+        row()
+            .key(format!("confirm-skip/{path}"))
+            .w_full()
+            .py(5.0)
+            .gap(10.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .child(icon(crate::file_icon::for_path(path, p.theme.dark), 16.0).a11y_hidden())
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(path.clone())
+                            .font(SMALL.mono())
+                            .color(if keep { p.text } else { p.muted })
+                            .w_full()
+                            .truncate_middle(),
+                    )
+                    .child(label(format!("{} · score {}", verdict.reason, verdict.score), p.muted).truncate()),
+            )
+            .child(
+                el().key(format!("confirm-skip-keep/{path}"))
+                    .role("checkbox")
+                    .label(format!("Don't ignore {path}"))
+                    .checked(keep)
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(1.0, 1.0, p.accent)
+                    .h(CONTROL_HEIGHT)
+                    .px(8.0)
+                    .radius(4.0)
+                    .center()
+                    .fill(if keep { p.selected } else { p.surface })
+                    .border(1.0, if keep { p.accent } else { p.border })
+                    .hover(p.hover)
+                    .child(label(if keep { "Reviewing" } else { "Don't ignore" }, if keep { p.accent } else { p.text }))
+                    .on_press(move |s: &mut State| s.toggle_keep(&toggled)),
+            )
+    });
+    let files = if count == 1 { "file" } else { "files" };
+    let (title, note, accept) = if confirm.ignored {
+        (
+            format!("{count} ignored {files}"),
+            "Left out of the review at your word. Bring any back with Don't ignore.",
+            if kept == 0 { "Done".to_owned() } else { format!("Review {kept} again") },
+        )
+    } else {
+        (
+            format!("{count} {files} likely {} no review", if count == 1 { "needs" } else { "need" }),
+            "The model scored these low. Accepted, they're left out of the sidebar's changes; keep any you want to read with Don't ignore.",
+            if kept == 0 { format!("Ignore {count}") } else { format!("Ignore {}, review {kept}", count - kept) },
+        )
+    };
+    Modal::new("confirm-skips", title, State::later_skips)
+    .width(620.0)
+    .note(note)
+    .child(col().key("confirm-skips-list").w_full().max_h(360.0).scroll(ScrollSpec::default()).children(rows))
+    .action(button("confirm-skips-later", if confirm.ignored { "Cancel" } else { "Later" }, ButtonStyle::Plain, p, State::later_skips))
+    .action(primary("confirm-skips-accept", &accept, p, State::accept_skips))
+    .build(p)
+}
+
+fn add_host_dialog(add: &crate::remote::AddHost, p: Palette) -> El {
+    let input = text_input(&add.address, CODE)
+        .key("add-host-address")
+        .label("Address")
+        .placeholder("build-box, or ssh me@10.0.0.4 -p 2222", p.muted)
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .focus_ring(1.0, 1.0, p.accent)
+        .autofocus()
+        .single_line()
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(4.0)
+        .fill(p.input)
+        .on_edit(|s: &mut State| &mut s.add_host.as_mut().expect("the dialog is open").address)
+        .on_submit(|s: &mut State, _| s.add_host());
+    Modal::new("add-host-dialog", "New Remote Host", State::close_add_host)
+        .note("An alias from ~/.ssh/config, or the ssh command you use to reach it. Options like a port or a key are kept.")
+        .child(input)
+        .children(add.error.clone().map(|error| label(error, p.removed).key("add-host-error").wrap()))
+        .action(button("add-host-cancel", "Cancel", ButtonStyle::Plain, p, State::close_add_host))
+        .action(primary("add-host-confirm", "Add", p, State::add_host))
+        .build(p)
+}
+
+/// The window dimmed behind a dialog.
+/// A dialog's dimmed backdrop, with the panel on it. Both fade in and out; the panel also
+/// grows from just under its size, staying centred, so it arrives rather than appears. Under
+/// Reduce Motion it's a short crossfade.
+fn scrim(key: &str, panel: El) -> El {
+    let enter = || Curve::tween(0.20, Easing::EASE_OUT);
+    let leave = || Curve::tween(0.15, Easing::EASE_IN);
+    let panel = panel.transition(Transition::scale(0.97)).transition_motion(enter(), leave());
+    col()
+        .key(key)
+        .transition(Transition::opacity())
+        .transition_motion(enter(), leave())
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(120.0)
+        .fill(hex("#00000066").expect("a valid scrim colour"))
+        .child(panel)
+}
+
+/// The forms the home page used to show: name and folders, a path, and a host. Not on the page
+/// now; the New Project and New Remote Host buttons will open them.
+#[allow(dead_code)]
+fn project_form(s: &State, p: Palette) -> El {
+    let browse = el()
+        .key("choose-folders")
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(8.0)
+        .radius(4.0)
+        .center()
+        .fill(p.accent)
+        .hover(p.accent_hover)
+        .child(label("Choose folders…", p.on_accent))
+        .on_press_tx(State::choose_folders);
+    col()
+        .w_full()
+        .gap(9.0)
+        .child(row().w_full().gap(5.0).center_y().child(project_name_input(s, p)).child(browse))
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .center_y()
+                .child(path_input(s, p))
+                .child(button("open", "Open folder", ButtonStyle::Plain, p, State::open)),
+        )
+        .child(remote_controls(s, p))
+}
+
+/// A home-page action: an icon and its name. `press` is None while it does nothing yet.
+fn icon_button(
+    key: &str,
+    glyph: &'static rune::Icon,
+    name: &str,
+    primary: bool,
+    p: Palette,
+    press: Option<fn(&mut State)>,
+) -> El {
+    let (fill, hover, color) =
+        if primary { (p.accent, p.accent_hover, p.on_accent) } else { (p.surface, p.hover, p.text) };
+    row()
+        .key(key)
+        .role("button")
+        .label(name)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(12.0)
+        .gap(7.0)
+        .radius(4.0)
+        .center()
+        .fill(fill)
+        .hover(hover)
+        .child(icon(glyph, 14.0).color(color))
+        .child(label(name, color))
+        .on_press(move |s: &mut State| {
+            if let Some(press) = press {
+                press(s)
+            }
+        })
+}
+
+/// A dialog's main button.
+fn primary(key: &str, name: &str, p: Palette, press: fn(&mut State)) -> El {
+    el().key(key)
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.0, 1.0, p.accent)
+        .h(CONTROL_HEIGHT)
+        .px(12.0)
+        .radius(4.0)
+        .center()
+        .fill(p.accent)
+        .hover(p.accent_hover)
+        .child(label(name, p.on_accent))
+        .on_press(press)
+}
+
+/// A first connection to a host: its key's fingerprint, to check before trusting it.
+fn host_key_dialog(ask: &crate::HostKeyAsk, p: Palette) -> El {
+    let panel = col()
+        .key("host-key-dialog")
+        .role("dialog")
+        .label(format!("Trust {}?", ask.host))
+        .w(460.0)
+        .px(14.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(PANEL_RADIUS)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .modal(true, State::reject_host_key)
+        .child(text(format!("Trust {}?", ask.host)).font(type_::LABEL).color(p.text))
+        .child(
+            label(
+                format!(
+                    "This Mac hasn't connected to {} before. Check that the fingerprint below is the one \
+                     its administrator gave you; trusting it adds it to your known_hosts, as ssh would.",
+                    ask.key.host
+                ),
+                p.muted,
+            )
+            .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(3.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(4.0)
+                .fill(p.input)
+                .child(label(ask.key.key_type.clone(), p.muted))
+                .child(text(ask.key.fingerprint.clone()).key("host-key-fingerprint").font(CODE).color(p.text).wrap()),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().grow(1.0))
+                .child(button("host-key-cancel", "Cancel", ButtonStyle::Plain, p, State::reject_host_key))
+                .child(primary("host-key-trust", "Trust and connect", p, State::trust_host_key)),
+        );
+    scrim("host-key-scrim", panel)
+}
+
+/// Something ssh asks while it connects: a password, a passphrase, a confirmation.
+fn ssh_prompt_dialog(s: &State, prompt: &crate::ssh::PromptView, p: Palette) -> El {
+    let mut input = text_input(&s.ssh_answer, type_::LABEL)
+        .key("ssh-answer")
+        .label(prompt.text.clone())
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .focus_ring(1.0, 1.0, p.accent)
+        .autofocus()
+        .single_line()
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(4.0)
+        .fill(p.input)
+        .on_edit(|s: &mut State| &mut s.ssh_answer)
+        .on_submit(|s: &mut State, _| s.answer_ssh_prompt());
+    if prompt.secret {
+        input = input.secure();
+    }
+    let panel = col()
+        .key("ssh-prompt-dialog")
+        .role("dialog")
+        .label(format!("{} asks", prompt.host))
+        .w(420.0)
+        .px(14.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(PANEL_RADIUS)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .modal(true, State::cancel_ssh_prompt)
+        .child(text(format!("Connecting to {}", prompt.host)).font(type_::LABEL).color(p.text))
+        .child(label(prompt.text.clone(), p.muted).key("ssh-prompt-text").wrap())
+        .child(input)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().grow(1.0))
+                .child(button("ssh-prompt-cancel", "Cancel", ButtonStyle::Plain, p, State::cancel_ssh_prompt))
+                .child(primary("ssh-prompt-answer", "Continue", p, State::answer_ssh_prompt)),
+        );
+    scrim("ssh-prompt-scrim", panel)
 }
 
 fn screen(s: &State, cx: &mut Cx<State>) -> El {
@@ -165,7 +700,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(repo) = s.repo.as_ref().filter(|_| !s.home) {
         toolbar = toolbar
             .child(
-                label(repo.repo_path.clone(), p.muted)
+                label(crate::review::display(s.host.as_deref(), &repo.repo_path), p.muted)
                     .grow(2.0)
                     .truncate_middle(),
             )
@@ -192,12 +727,19 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         .pl(left)
         .fill(p.base)
         .child(toolbar);
+    // Opening a project or folder: the orb in place of whatever was there.
     if s.opening {
-        window = window.child(
-            label("Reading repository…", p.accent)
+        return window.child(
+            col()
                 .key("loading-repository")
-                .px(8.0)
-                .py(2.0),
+                .role("status")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .gap(14.0)
+                .child(crate::orb::orb(p.theme.dark))
+                .child(label("Opening…", p.muted)),
         );
     }
     if let Some(error) = &s.error {
@@ -221,7 +763,10 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
                     .child(settings_page(s, p)),
             );
         }
-        return window.child(project_picker(s, cx, p));
+        // What's left under the toolbar and any status line, for the picker to centre in.
+        let status_lines = usize::from(s.error.is_some());
+        let height = cx.window_size().1 - top - bottom - TOOLBAR_HEIGHT - 20.0 * status_lines as f32;
+        return window.child(project_picker(s, height, p));
     };
     let project = s.current_project();
     let repo_name = project.map_or_else(|| folder_name(&repo.repo_path), |project| &project.name);
@@ -279,9 +824,11 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
             project
                 .filter(|project| project.folders.len() > 1)
                 .map(|project| {
-                    let folders = project.folders.iter().map(|path| {
-                        let active = repo.repo_path == *path;
-                        let path = path.clone();
+                    let open = s.place();
+                    let folders = project.folders.iter().map(|folder| {
+                        let active = open.as_ref() == Some(folder);
+                        let path = folder.display();
+                        let folder = folder.clone();
                         row()
                             .key(format!("folder/{path}"))
                             .role("button")
@@ -300,17 +847,20 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
                             .fill(if active { p.selected } else { p.base })
                             .hover(p.hover)
                             .child(
-                                text("\u{ea83}")
-                                    .font(FILE_ICON)
-                                    .color(p.muted)
-                                    .a11y_hidden(),
+                                icon(crate::file_icon::folder(p.theme.dark), 14.0).a11y_hidden(),
                             )
                             .child(
-                                label(folder_name(&path), if active { p.accent } else { p.text })
+                                label(
+                                    match &folder.host {
+                                        None => folder_name(&folder.root).to_owned(),
+                                        Some(host) => format!("{} · {host}", folder_name(&folder.root)),
+                                    },
+                                    if active { p.accent } else { p.text },
+                                )
                                     .grow(1.0)
                                     .truncate_middle(),
                             )
-                            .on_press(move |s: &mut State| s.open_folder(&path))
+                            .on_press(move |s: &mut State| s.open_folder(&folder))
                     });
                     col()
                         .key("project-folders")
@@ -329,36 +879,22 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
                         .child(el().w_full().h(1.0).fill(p.border))
                 }),
         )
-        .child(
-            col()
-                .key("files")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(3.0)
-                .gap(1.0)
-                .scroll(ScrollSpec::default())
-                .children(
-                    repo.files
-                        .iter()
-                        .enumerate()
-                        .map(|(i, file)| file_button(i, file, s.selected == Some(i), p)),
-                ),
-        );
-    let file = s.selected.and_then(|index| repo.files.get(index));
+        .children(skipped_row(s, p))
+        .child(file_tree(s, p));
+    let file = s.main_file();
     let main = match file {
         Some(file) => review_panel(p)
             .child(
                 pane_header(file.path.clone(), p)
-                    .child(accept_button(s, file, p))
+                    .children(s.viewing.is_none().then(|| accept_button(s, file, p)))
                     .children((!s.panes.is_empty()).then(|| zoom_button(s, crate::panes::MAIN, p))),
             )
             .child(el().w_full().h(1.0).fill(p.border))
             .child(diff(s, Shown::Main(file), p))
             .children(s.composing.then(|| composer(s, p))),
         None => review_panel(p).child(message(
-            "Working tree clean",
-            "Staged, unstaged, and untracked files appear here when they change.",
+            if repo.files.is_empty() { "Working tree clean" } else { "Pick a file" },
+            "Open any file from the tree. Changed files are marked with their status and line counts.",
             p,
         )),
     };
@@ -478,70 +1014,127 @@ fn project_name_input(s: &State, p: Palette) -> El {
         .on_edit(|s: &mut State| &mut s.project_name)
 }
 
-fn project_picker(s: &State, cx: &Cx<State>, p: Palette) -> El {
-    let browse = el()
-        .key("choose-folders")
+/// Opening a folder on another machine: the host as `ssh` would take it, and a path there.
+fn remote_controls(s: &State, p: Palette) -> El {
+    let host = field(
+        &s.remote_host,
+        "remote-host",
+        "SSH host",
+        "build-box, or ssh me@10.0.0.4 -p 2222",
+        p,
+        |s| &mut s.remote_host,
+    )
+    .on_submit(|s: &mut State, _| s.open_remote());
+    let path = field(&s.remote_path, "remote-path", "Path on the host", "~/code/app", p, |s| {
+        &mut s.remote_path
+    })
+    .max_w(170.0)
+    .on_submit(|s: &mut State, _| s.open_remote());
+    let known = s.settings.ssh_hosts.iter().map(|entry| {
+        let alias = entry.alias.clone();
+        el().key(format!("known-host/{alias}"))
+            .role("button")
+            .label(format!("Use {alias}"))
+            .help(entry.command())
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.0, 1.0, p.accent)
+            .h(20.0)
+            .px(7.0)
+            .radius(10.0)
+            .center()
+            .fill(p.surface)
+            .border(1.0, p.border)
+            .hover(p.hover)
+            .child(text(alias.clone()).font(SMALL.mono()).color(p.text))
+            .on_press(move |s: &mut State| s.use_host(&alias))
+    });
+    col()
+        .key("remote-controls")
+        .w_full()
+        .gap(5.0)
+        .pt(4.0)
+        .child(label(
+            "Or open one on another machine over SSH: an alias from ~/.ssh/config, or the ssh command you use.",
+            p.muted,
+        )
+        .wrap()
+        .w_full())
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .center_y()
+                .child(host)
+                .child(path)
+                .child(button("open-remote", "Open on host", ButtonStyle::Plain, p, State::open_remote)),
+        )
+        .children((!s.settings.ssh_hosts.is_empty()).then(|| row().gap(4.0).wrap().children(known)))
+}
+
+/// A project on the home page: its name as the header, then each of its folders with the
+/// machine it's on. Pressing anywhere on it opens the project; `current` marks the one
+/// already open.
+fn project_card(project: &crate::projects::Project, current: bool, p: Palette) -> El {
+    let id = project.id.clone();
+    let header = row()
+        .w_full()
+        .h(30.0)
+        .px(10.0)
+        .gap(7.0)
+        .center_y()
+        .child(icon(&crate::icons::PROJECT, 13.0).color(if current { p.accent } else { p.muted }))
+        .child(text(project.name.clone()).font(type_::LABEL).color(p.text).grow(1.0).min_w(0.0).truncate())
+        .children(current.then(|| label("Open", p.accent)));
+    let folders = project.folders.iter().map(|folder| {
+        let local = folder.host.is_none();
+        row()
+            .w_full()
+            .h(20.0)
+            .gap(6.0)
+            .center_y()
+            .child(icon(if local { &crate::icons::LAPTOP } else { &crate::icons::SERVER }, 11.0).color(p.muted))
+            .children(folder.host.clone().map(|host| text(host).font(SMALL).color(p.muted)))
+            .child(
+                text(crate::review::short_path(folder.host.as_deref(), &folder.root))
+                    .font(SMALL.mono())
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_middle(),
+            )
+            .help(folder.display())
+    });
+    col()
+        .key(format!("project/{id}"))
         .role("button")
+        .label(format!("Open project {}", project.name))
         .focusable(true)
         .press_on_return()
         .focus_ring(1.0, 1.0, p.accent)
-        .h(CONTROL_HEIGHT)
-        .px(8.0)
-        .radius(4.0)
-        .center()
-        .fill(p.accent)
-        .hover(p.accent_hover)
-        .child(label("Choose folders…", p.on_accent))
-        .on_press_tx(State::choose_folders);
-    let heading = TextStyle::new(24.0, 600.0);
-    let mut list = col().gap(2.0).w_full().min_w(0.0);
+        .w_full()
+        .radius(6.0)
+        .fill(if current { p.selected } else { p.surface })
+        .hover(p.hover)
+        .border(1.0, if current { p.accent } else { p.border })
+        .child(header)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(col().w_full().px(10.0).py(6.0).gap(1.0).children(folders))
+        .on_press(move |s: &mut State| s.open_project(&id))
+}
+
+/// The home page; its content sits centred in `height` and scrolls when it's taller.
+fn project_picker(s: &State, height: f32, p: Palette) -> El {
+    let mut list = col().gap(8.0).w_full().min_w(0.0);
     if s.projects.is_empty() {
         list = list.child(label(
             "No projects yet. Open a repository to add one.",
             p.muted,
         ));
     }
-    for project in &s.projects {
+    for project in crate::projects::recent(&s.projects, RECENT_PROJECTS) {
         let current = s.active_project.as_deref() == Some(project.id.as_str());
-        let id = project.id.clone();
-        let detail = match project.folders.as_slice() {
-            [path] => path.clone(),
-            folders => format!("{} folders", folders.len()),
-        };
-        list = list.child(
-            row()
-                .key(format!("project/{id}"))
-                .role("button")
-                .label(format!("Open project {}", project.name))
-                .help(project.folders.join("\n"))
-                .focusable(true)
-                .press_on_return()
-                .focus_ring(1.0, -1.0, p.accent)
-                .w_full()
-                .h(29.0)
-                .gap(8.0)
-                .px(7.0)
-                .radius(4.0)
-                .center_y()
-                .fill(if current { p.selected } else { p.surface })
-                .hover(p.hover)
-                .child(
-                    text(project.name.clone())
-                        .font(type_::LABEL)
-                        .color(p.text)
-                        .w(124.0)
-                        .truncate(),
-                )
-                .child(
-                    text(detail)
-                        .font(SMALL.mono())
-                        .color(p.muted)
-                        .grow(1.0)
-                        .truncate_middle(),
-                )
-                .children(current.then(|| label("Open", p.accent)))
-                .on_press(move |s: &mut State| s.open_project(&id)),
-        );
+        list = list.child(project_card(project, current, p));
     }
     let controls = col()
         .key("project-controls")
@@ -549,40 +1142,23 @@ fn project_picker(s: &State, cx: &Cx<State>, p: Palette) -> El {
         .max_w(520.0)
         .min_w(0.0)
         .gap(9.0)
-        .child(text("Projects").font(heading).color(p.text))
-        .child(label(
-            "Choose one or more Git folders to create a project.",
-            p.muted,
-        ))
+        .child(row().w_full().center().child(label("onlydiffs", p.text)))
         .child(
             row()
                 .w_full()
-                .gap(5.0)
-                .center_y()
-                .child(project_name_input(s, p))
-                .child(browse),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(5.0)
-                .center_y()
-                .child(path_input(s, p))
-                .child(button(
-                    "open",
-                    "Open folder",
-                    ButtonStyle::Plain,
-                    p,
-                    State::open,
-                )),
+                .gap(6.0)
+                .child(icon_button("new-project", &crate::icons::FOLDER_PLUS, "New Project", true, p, Some(State::open_new_project)))
+                .child(icon_button("new-remote-host", &crate::icons::SERVER, "New Remote Host", false, p, Some(State::open_add_host))),
         )
         .child(row().w_full().h(1.0).fill(p.border))
         .child(label(
-            format!("LOCAL PROJECTS  ·  {}", s.projects.len()),
+            match s.projects.len() {
+                count if count > RECENT_PROJECTS => format!("RECENT PROJECTS  ·  {RECENT_PROJECTS} of {count}"),
+                count => format!("RECENT PROJECTS  ·  {count}"),
+            },
             p.muted,
         ))
         .child(list);
-    let art = crate::ascii_wake::view(s, cx.is_reduced_motion() || cx.system_reduced_motion());
     col()
         .key("project-picker")
         .w_full()
@@ -593,10 +1169,10 @@ fn project_picker(s: &State, cx: &Cx<State>, p: Palette) -> El {
         .child(
             col()
                 .w_full()
-                .center_y()
+                .min_h(height.max(0.0))
+                .center()
                 .padding(8.0)
                 .gap(6.0)
-                .child(art)
                 .child(controls),
         )
 }
@@ -613,53 +1189,6 @@ fn review_panel(p: Palette) -> El {
         .fill(p.surface)
         .border(1.0, p.border)
         .border_layout()
-}
-
-fn file_button(index: usize, file: &FileChange, selected: bool, p: Palette) -> El {
-    let (status, color) = match file.status {
-        ChangeStatus::Added => ("A", p.added),
-        ChangeStatus::Modified => ("M", p.accent),
-        ChangeStatus::Deleted => ("D", p.removed),
-        ChangeStatus::Renamed => ("R", p.accent),
-        ChangeStatus::Untracked => ("?", p.muted),
-    };
-    let stage = if file.staged { "Staged" } else { "Unstaged" };
-    row()
-        .key(format!("file/{}", file.id))
-        .role("button")
-        .label(format!("{stage}: {}", file.path))
-        .help(format!("{stage}: {}", file.path))
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(1.0, -1.0, p.accent)
-        .w_full()
-        .h(FILE_ROW_HEIGHT)
-        .px(5.0)
-        .gap(4.0)
-        .center_y()
-        .radius(4.0)
-        .fill(if selected { p.selected } else { p.base })
-        .hover(p.hover)
-        .child(
-            text(crate::file_icon::for_path(&file.path))
-                .font(FILE_ICON)
-                .color(if selected { p.accent } else { p.muted })
-                .w(13.0)
-                .a11y_hidden(),
-        )
-        .child(
-            text(file.path.clone())
-                .font(type_::LABEL)
-                .color(if selected { p.accent } else { p.text })
-                .grow(1.0)
-                .truncate_middle(),
-        )
-        .child(text(status).font(SMALL.mono()).color(color))
-        .children(file.staged.then(|| label("S", p.accent)))
-        .children((file.additions > 0).then(|| label(format!("+{}", file.additions), p.added)))
-        .children((file.deletions > 0).then(|| label(format!("−{}", file.deletions), p.removed)))
-        .on_press(move |s: &mut State| s.select(index))
-        .on_secondary_press(move |s: &mut State, at, tx| s.file_menu(index, at, tx))
 }
 
 fn message(title: &str, detail: &str, p: Palette) -> El {
@@ -685,8 +1214,8 @@ enum Shown<'a> {
 fn shown_patch<'a>(s: &'a State, shown: Shown) -> Option<(&'a Option<Result<Patch, String>>, &'a str, String, u64)> {
     match shown {
         Shown::Main(_) => {
-            let path = s.selected.and_then(|index| s.repo.as_ref()?.files.get(index))?;
-            Some((&s.patch, path.path.as_str(), String::new(), s.generation))
+            let file = s.main_file()?;
+            Some((&s.patch, file.path.as_str(), String::new(), s.generation))
         }
         Shown::Pane(index) => {
             let pane = s.panes.get(index)?;
@@ -709,11 +1238,10 @@ fn diff(s: &State, shown: Shown, p: Palette) -> El {
     };
     let patch = match patch {
         Some(Ok(Patch::Text(patch))) if patch.rows.is_empty() => {
-            return message(
-                "No text changes",
-                "The file may have changed in mode or name only.",
-                p,
-            );
+            return match shown {
+                Shown::Main(_) if s.viewing.is_some() => message("Empty file", "This file has no lines.", p),
+                _ => message("No text changes", "The file may have changed in mode or name only.", p),
+            };
         }
         Some(Ok(Patch::Text(patch))) => patch,
         Some(Ok(Patch::Binary)) => {
@@ -745,7 +1273,7 @@ fn diff(s: &State, shown: Shown, p: Palette) -> El {
                 // The main pane's file is looked up again: rows outlive this frame's borrow.
                 let shown = match pane {
                     Some(index) => Shown::Pane(index),
-                    None => match s.selected.and_then(|index| s.repo.as_ref()?.files.get(index)) {
+                    None => match s.main_file() {
                         Some(file) => Shown::Main(file),
                         None => return el(),
                     },
@@ -917,6 +1445,27 @@ fn tone_color(ready: bool, any: bool, p: Palette) -> Color {
     }
 }
 
+/// An agent's mark. Claude's keeps its own colour; the rest take `color`.
+fn agent_icon(agent: crate::Agent, size: f32, color: Color) -> El {
+    match agent {
+        crate::Agent::Claude => icon(&crate::icons::CLAUDE, size),
+        crate::Agent::Codex => icon(&crate::icons::OPENAI, size).color(color),
+        crate::Agent::OpenCode => icon(&crate::icons::OPENCODE, size).color(color),
+        crate::Agent::Antigravity => icon(&crate::icons::ANTIGRAVITY, size).color(color),
+    }
+}
+
+/// What a session's chip in the composer says: the agent, and which of its sessions
+/// when another session among `choices` is the same agent.
+pub fn chip_name(choice: &SessionChoice, choices: &[&SessionChoice]) -> String {
+    let agent = choice.tie.agent;
+    if choices.iter().filter(|other| other.tie.agent == agent).count() > 1 {
+        format!("{} · {}", agent.name(), session_name(choice))
+    } else {
+        agent.name().to_owned()
+    }
+}
+
 pub fn session_name(choice: &SessionChoice) -> String {
     choice
         .tie
@@ -925,19 +1474,14 @@ pub fn session_name(choice: &SessionChoice) -> String {
         .unwrap_or_else(|| choice.tie.folder())
 }
 
-/// The toolbar's word on Claude: whether a message sent now would land, and where.
+/// The toolbar's word on the agents: whether a message sent now would land, and where.
 fn claude_status(s: &State, p: Palette) -> El {
-    let claude: Vec<_> = s
-        .sessions
-        .iter()
-        .flatten()
-        .filter(|choice| choice.tie.agent == crate::Agent::Claude)
-        .collect();
+    let found: Vec<_> = s.sessions.iter().flatten().collect();
     let ready = s.ready_sessions();
     let (label, detail) = match (&s.sessions, s.target(), ready.len()) {
-        (None, _, _) => ("Claude · checking…".to_owned(), String::new()),
+        (None, _, _) => ("Agents · checking…".to_owned(), String::new()),
         (_, Some(target), _) => (
-            format!("Claude · {}", session_name(target)),
+            format!("{} · {}", target.tie.agent.name(), session_name(target)),
             format!(
                 "Messages go to pid {} in {}, {}.",
                 target.tie.pid,
@@ -949,9 +1493,9 @@ fn claude_status(s: &State, p: Palette) -> El {
                 }
             ),
         ),
-        (_, None, 0) => match claude.first() {
+        (_, None, 0) => match found.first() {
             Some(choice) => (
-                "Claude · not reachable".to_owned(),
+                format!("{} · not reachable", choice.tie.agent.name()),
                 format!(
                     "{}\n\n{}",
                     choice.unavailable.unwrap_or_default(),
@@ -959,22 +1503,16 @@ fn claude_status(s: &State, p: Palette) -> El {
                 ),
             ),
             None => (
-                "No Claude session".to_owned(),
+                "No agent session".to_owned(),
                 crate::agents::claude::explain_unreachable(&[]),
             ),
         },
-        (_, None, count) => (
-            format!("Claude · {count} sessions"),
-            "Pick one in the composer.".to_owned(),
-        ),
+        (_, None, count) => (format!("{count} agent sessions"), "Pick one in the composer.".to_owned()),
     };
     // Which agent, and Rex beside it when a message would be typed into its pane: a session
     // with the onlydiffs channel takes it there, even when it runs in Rex.
-    let shown = s.target().or(claude.first().copied());
-    let agent_icon = shown.map(|choice| match choice.tie.agent {
-        crate::Agent::Claude => icon(&crate::icons::CLAUDE, 14.0).key("agent-icon"),
-        crate::Agent::Codex => icon(&crate::icons::OPENAI, 14.0).color(p.text).key("agent-icon"),
-    });
+    let shown = s.target().or(found.first().copied());
+    let agent_icon = shown.map(|choice| agent_icon(choice.tie.agent, 14.0, p.text).key("agent-icon"));
     let via_rex = s.target().is_some_and(|target| !target.channel && target.rex.is_some());
     row()
         .key("claude-status")
@@ -987,7 +1525,7 @@ fn claude_status(s: &State, p: Palette) -> El {
         .child(
             el().size(6.0, 6.0)
                 .radius(3.0)
-                .fill(tone_color(!ready.is_empty(), !claude.is_empty(), p)),
+                .fill(tone_color(!ready.is_empty(), !found.is_empty(), p)),
         )
         .children(agent_icon.map(|agent| agent.a11y_hidden()))
         .children(via_rex.then(|| {
@@ -1006,9 +1544,12 @@ fn composer(s: &State, p: Palette) -> El {
     let chips = (ready.len() > 1).then(|| {
         row().gap(3.0).children(ready.iter().map(|choice| {
             let pid = choice.tie.pid;
-            let picked = target.is_some_and(|target| target.tie.pid == pid);
-            el().key(format!("session/{pid}"))
+            let pick = crate::agents::Pick::of(choice);
+            let picked = target.is_some_and(|target| pick.is(target));
+            let name = chip_name(choice, &ready);
+            row().key(format!("session/{pid}"))
                 .role("radio")
+                .label(name.clone())
                 .checked(picked)
                 .help(format!(
                     "pid {} in {}, via {}",
@@ -1021,23 +1562,25 @@ fn composer(s: &State, p: Palette) -> El {
                 .focus_ring(1.0, 1.0, p.accent)
                 .h(20.0)
                 .px(6.0)
+                .gap(4.0)
                 .radius(4.0)
-                .center()
+                .center_y()
                 .fill(if picked { p.selected } else { p.surface })
                 .border(1.0, if picked { p.accent } else { p.border })
                 .hover(p.hover)
-                .child(label(
-                    session_name(choice),
-                    if picked { p.accent } else { p.muted },
-                ))
-                .on_press(move |s: &mut State| s.chosen = Some(pid))
+                .child(agent_icon(choice.tie.agent, 12.0, if picked { p.accent } else { p.muted }).a11y_hidden())
+                .child(label(name, if picked { p.accent } else { p.muted }))
+                .on_press(move |s: &mut State| s.choose(pick.clone()))
         }))
     });
     let can_send = target.is_some() && !s.sending;
     let send = el()
         .key("send")
         .role("button")
-        .label("Send to Claude")
+        .label(match target {
+            Some(target) => format!("Send to {}", target.tie.agent.name()),
+            None => "Send".to_owned(),
+        })
         .focusable(true)
         .press_on_return()
         .focus_ring(1.0, 1.0, p.accent)
@@ -1055,7 +1598,13 @@ fn composer(s: &State, p: Palette) -> El {
     let input = text_input(&s.draft, type_::LABEL)
         .key("composer-input")
         .label("Message about the referenced code")
-        .placeholder("Ask Claude… click lines or select code to refer to them here", p.muted)
+        .placeholder(
+            format!(
+                "Ask {}… click lines or select code to refer to them here",
+                target.map_or("the agent", |target| target.tie.agent.name())
+            ),
+            p.muted,
+        )
         .pill_colors(p.selected, Some(p.accent))
         .on_escape(|s: &mut State, _| s.close_composer())
         .color(p.text)
@@ -1185,22 +1734,31 @@ fn command_palette(s: &State, open: &crate::palette::Open, p: Palette) -> El {
             .on_press_tx(move |s: &mut State, tx| s.run_palette_tx(index, tx));
         if let crate::palette::Command::OpenFile(_) = item.command {
             line = line.child(
-                text(crate::file_icon::for_path(&item.label))
-                    .font(FILE_ICON)
-                    .color(if lit { p.accent } else { p.muted })
-                    .w(13.0)
-                    .a11y_hidden(),
+                icon(crate::file_icon::for_path(&item.label, p.theme.dark), 14.0).a11y_hidden(),
             );
         }
+        let color = match (lit, item.ignored) {
+            (true, _) => p.accent,
+            (false, true) => p.muted,
+            (false, false) => p.text,
+        };
         list = list.child(
             line.child(
                 text(item.label.clone())
                     .font(type_::LABEL)
-                    .color(if lit { p.accent } else { p.text })
+                    .color(color)
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate_middle(),
             )
+            .children(item.ignored.then(|| {
+                el().key("ignored-badge")
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .border(1.0, p.border)
+                    .child(label("ignored", p.muted))
+            }))
             .children((!item.hint.is_empty()).then(|| label(item.hint.clone(), p.muted))),
         );
     }
@@ -1240,11 +1798,7 @@ fn pane_header(path: String, p: Palette) -> El {
         .gap(3.0)
         .center_y()
         .child(
-            text(crate::file_icon::for_path(&path))
-                .font(FILE_ICON)
-                .color(p.accent)
-                .w(14.0)
-                .a11y_hidden(),
+            icon(crate::file_icon::for_path(&path, p.theme.dark), 14.0).a11y_hidden(),
         )
         .child(text(path).font(CODE).color(p.text).grow(1.0).min_w(0.0).truncate_middle())
 }
@@ -1406,7 +1960,81 @@ fn settings_page(s: &State, p: Palette) -> El {
                     "Layout",
                     "Unified puts removed lines above the lines that replace them; Split puts the old version on the left.",
                     choices,
-                )),
+                ))
+                .child(setting(
+                    "Sidebar",
+                    "Changed files lists only the files with changes that need review. All files lists every file in the folder, the changed ones marked.",
+                    row().gap(3.0).children([(false, "Changed files"), (true, "All files")].map(|(all, name)| {
+                        let picked = s.settings.show_all_files == all;
+                        el().key(format!("sidebar/{}", if all { "all" } else { "changed" }))
+                            .role("radio")
+                            .label(name)
+                            .checked(picked)
+                            .focusable(true)
+                            .press_on_return()
+                            .focus_ring(1.0, 1.0, p.accent)
+                            .h(CONTROL_HEIGHT)
+                            .px(10.0)
+                            .radius(4.0)
+                            .center()
+                            .fill(if picked { p.selected } else { p.surface })
+                            .border(1.0, if picked { p.accent } else { p.border })
+                            .hover(p.hover)
+                            .child(label(name, if picked { p.accent } else { p.text }))
+                            .on_press(move |s: &mut State| s.set_show_all_files(all))
+                    })),
+                ))
+                .child(text("Review").font(SMALL).color(p.muted).pt(14.0).pb(2.0))
+                .child(setting(
+                    "Groq API key",
+                    "Picks the changed files that likely need no review, with a fast model on Groq. Only paths and line counts are sent, never file contents. Kept in plain text in ~/.onlydiffs/settings.json.",
+                    row()
+                        .w(300.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            field(&s.groq_key, "groq-key", "Groq API key", "gsk_…", p, |s| &mut s.groq_key)
+                                .on_submit(|s: &mut State, _| s.save_groq_key()),
+                        )
+                        .child(button("groq-key-save", "Save", ButtonStyle::Plain, p, State::save_groq_key)),
+                ))
+                .child(text("SSH hosts").font(SMALL).color(p.muted).pt(14.0).pb(2.0))
+                .children(s.settings.ssh_hosts.is_empty().then(|| {
+                    label("None yet. Open a folder on a host from the Projects page to add one.", p.muted).py(10.0)
+                }))
+                .children(s.settings.ssh_hosts.iter().map(|entry| {
+                    let info = crate::ssh::hosts().info(&entry.alias);
+                    let detail = match &info {
+                        Some(info) => format!(
+                            "Connected · {} · git {}{}",
+                            info.platform,
+                            info.git_version,
+                            if info.channel_registered { "" } else { " · Claude Code there isn't set up for messages" }
+                        ),
+                        None => "Not connected".to_owned(),
+                    };
+                    let forget = entry.alias.clone();
+                    let disconnect = entry.alias.clone();
+                    let controls = row()
+                        .gap(4.0)
+                        .children(info.is_some().then(|| {
+                            button(
+                                &format!("disconnect/{disconnect}"),
+                                "Disconnect",
+                                ButtonStyle::Plain,
+                                p,
+                                move |s| s.disconnect_host(&disconnect),
+                            )
+                        }))
+                        .child(button(
+                            &format!("forget/{forget}"),
+                            "Forget",
+                            ButtonStyle::Plain,
+                            p,
+                            move |s| s.forget_host(&forget),
+                        ));
+                    setting(&entry.command(), &detail, controls)
+                })),
         )
 }
 
@@ -1504,11 +2132,11 @@ fn update_status(s: &State, p: Palette) -> Option<El> {
     })
 }
 
-/// Commit: asks the connected Claude session to commit everything, or opens the dialog.
+/// Commit: asks the connected agent session to commit everything, or opens the dialog.
 fn commit_button(s: &State, p: Palette) -> El {
     let help = match s.target() {
         Some(target) => format!("Ask {} to commit all changes with a meaningful message", session_name(target)),
-        None if s.ready_sessions().len() > 1 => "Choose which Claude session commits, or write the message yourself".into(),
+        None if s.ready_sessions().len() > 1 => "Choose which agent session commits, or write the message yourself".into(),
         None => "Commit all changes with a message you write".into(),
     };
     el().key("commit")
@@ -1547,7 +2175,7 @@ fn commit_dialog(s: &State, dialog: &crate::commit::Dialog, p: Palette) -> El {
     let explain = dialog
         .reason
         .clone()
-        .unwrap_or_else(|| "No Claude session is connected, so write the message yourself.".into());
+        .unwrap_or_else(|| "No agent session is connected, so write the message yourself.".into());
     let input = text_input(&dialog.message, type_::LABEL)
         .key("commit-message")
         .label("Commit message")
@@ -1656,3 +2284,137 @@ fn accept_button(s: &State, file: &onlydiffs_core::contract::FileChange, p: Pale
     button
 }
 
+
+/// Above the tree: how many changed files likely need no review, and a switch to mark them
+/// like the rest; or why that couldn't be worked out.
+fn skipped_row(s: &State, p: Palette) -> Option<El> {
+    let row_of = |key: &str| row().key(key).w_full().px(8.0).py(5.0).gap(6.0).center_y();
+    if let Some(error) = &s.skip_error {
+        return Some(
+            row_of("skipped-error")
+                .help(format!("Couldn't check which files need review: {error}"))
+                .child(label(error.clone(), p.removed).grow(1.0).min_w(0.0).truncate())
+                .child(
+                    el().key("skipped-retry")
+                        .role("button")
+                        .label("Check again which files need review")
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(1.0, 1.0, p.accent)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover(p.hover)
+                        .child(label("Retry", p.accent))
+                        .on_press(State::retry_skips),
+                ),
+        );
+    }
+    // Only while some wait to be confirmed (the list was put off with Later); once accepted,
+    // the ignored files are reached from the command palette.
+    let count = s.awaiting_count();
+    if count == 0 || s.confirm_skips.is_some() {
+        return None;
+    }
+    let what = format!("{count} {} likely need{} no review", if count == 1 { "file" } else { "files" }, if count == 1 { "s" } else { "" });
+    Some(
+        row_of("skipped-files")
+            .child(label(what, p.muted).grow(1.0).min_w(0.0).truncate())
+            .child(
+                el().key("skipped-review")
+                    .role("button")
+                    .label("Confirm the files that likely need no review")
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(1.0, 1.0, p.accent)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .hover(p.hover)
+                    .child(label("Review", p.accent))
+                    .on_press(State::offer_confirmation),
+            ),
+    )
+}
+
+/// Every file in the project, folders first, the changed ones marked with their status and
+/// line counts and the folders holding them with a dot. A changed file opens its diff; any
+/// other opens whole. Right-click a changed file for the pane menu.
+fn file_tree(s: &State, p: Palette) -> El {
+    use crate::files::{Entry, entry};
+    use rune_kit::{FileNode, Kit, Tree, TreeItem, TreeStyle};
+    let kit = Kit::neutral(p.theme.dark);
+    let mut style = TreeStyle::from_kit(&kit)
+        .label(type_::LABEL, p.text, p.accent)
+        .hover(p.hover)
+        .chevron_colors(p.muted, p.accent)
+        .radius(4.0);
+    style.row_height = FILE_ROW_HEIGHT;
+    style.selected = p.selected;
+    style.guide = p.border;
+    Tree::new(|s: &State| &s.tree, |s: &mut State| &mut s.tree, FileNode::label)
+        .row(move |node, tree_row| {
+            // Material icons: a folder by its name, open or closed as it shows; a file by its type. The
+            // tree keeps presses on a leading element for that element, so a file's icon opens
+            // it itself, as a press on the name does.
+            let item = if node.dir {
+                let open = tree_row.expanded.unwrap_or(false);
+                TreeItem::new(node.name.clone())
+                    .leading(icon(crate::file_icon::folder_shown(&node.path, open, p.theme.dark), 14.0).a11y_hidden())
+            } else {
+                let path = node.path.clone();
+                TreeItem::new(node.name.clone()).leading(
+                    icon(crate::file_icon::for_path(&node.path, p.theme.dark), 14.0)
+                        .a11y_hidden()
+                        .key("file-glyph")
+                        .on_press(move |s: &mut State| s.open_path(&path)),
+                )
+            };
+            match entry(node) {
+                Some(Entry::Changed { status, staged, additions, deletions, skip }) => {
+                    let (letter, color) = match status {
+                        ChangeStatus::Added => ("A", p.added),
+                        ChangeStatus::Modified => ("M", p.accent),
+                        ChangeStatus::Deleted => ("D", p.removed),
+                        ChangeStatus::Renamed => ("R", p.accent),
+                        ChangeStatus::Untracked => ("U", p.added),
+                    };
+                    // Shown though it likely needs no review: muted, with why on hover.
+                    let color = if skip.is_some() { p.muted } else { color };
+                    item.label_color(color).trailing(
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .children(skip.clone().map(|reason| {
+                                label("ignored", p.muted).key("skip-mark").help(format!("Likely needs no review: {reason}"))
+                            }))
+                            .children((*additions > 0).then(|| label(format!("+{additions}"), p.added)))
+                            .children((*deletions > 0).then(|| label(format!("−{deletions}"), p.removed)))
+                            .children(staged.then(|| label("S", p.accent)))
+                            .child(text(letter).font(SMALL.mono()).color(color)),
+                    )
+                }
+                Some(Entry::Holds) => item.dot(p.accent),
+                None => item,
+            }
+        })
+        .on_select(|s: &mut State, id, _| {
+            if !s.tree.is_branch(id) {
+                let path = id.to_owned();
+                s.open_path(&path);
+            }
+        })
+        .on_menu(|s: &mut State, id, at, tx| {
+            if let Some(index) = s.changed_index(id) {
+                s.file_menu(index, at, tx);
+            }
+        })
+        .scroll_bar(true)
+        .style(style)
+        .name("Files")
+        .build(s, &kit)
+        .key("files")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+}

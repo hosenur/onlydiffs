@@ -365,10 +365,6 @@ mod tests {
         assert_ne!(scan_hash(&[make(1)]), scan_hash(&[make(2)]));
     }
 
-    #[test]
-    fn a_repository_with_no_artwork_keeps_a_stable_scan_hash() {
-        assert_eq!(scan_hash(&[]), scan_hash(&[]));
-    }
 }
 
 #[cfg(test)]

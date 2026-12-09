@@ -68,7 +68,7 @@ impl HighlightMap {
     /// `function`.
     pub fn new(capture_names: &[&str]) -> Self {
         let find = |name: &str| {
-            let mut candidate = name;
+            let mut candidate = legacy(name).unwrap_or(name);
             loop {
                 if let Some(ix) = KEYS.iter().position(|key| *key == candidate) {
                     return Some(HighlightId(ix as u16));
@@ -84,6 +84,21 @@ impl HighlightMap {
     }
 }
 
+/// nvim-treesitter's pre-2024 capture names, which some grammars' bundled
+/// queries (Kotlin's) still use, as the names `KEYS` knows them by.
+fn legacy(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "conditional" | "repeat" | "include" | "exception" => "keyword",
+        "float" => "number",
+        "character" => "string",
+        "string.regex" => "string.special",
+        "string.escape" => "escape",
+        "namespace" => "module",
+        "parameter" => "variable.parameter",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +109,14 @@ mod tests {
         assert_eq!(key(map.get(0).unwrap()), "function");
         assert_eq!(key(map.get(1).unwrap()), "function.builtin");
         assert_eq!(map.get(2), None);
+    }
+
+    #[test]
+    fn old_nvim_names_find_their_current_keys() {
+        let map = HighlightMap::new(&["conditional", "float", "parameter", "keyword.function"]);
+        assert_eq!(key(map.get(0).unwrap()), "keyword");
+        assert_eq!(key(map.get(1).unwrap()), "number");
+        assert_eq!(key(map.get(2).unwrap()), "variable.parameter");
+        assert_eq!(key(map.get(3).unwrap()), "keyword");
     }
 }

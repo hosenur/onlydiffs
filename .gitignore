@@ -38,3 +38,6 @@ target
 
 # Local SSH test host (holds a private key)
 .linux-test-host/
+
+# Remote agents built for the bundle (apps/desktop/scripts/build-agents.sh)
+apps/desktop/agents/

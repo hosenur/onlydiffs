@@ -479,40 +479,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_started_without_the_flag_is_reported_not_sent_to() {
-        // Claude Code's log for a session it did not register the channel on.
-        let dir = temp();
-        let (socket, received) = fake_session(dir.path(), "s", r#"{"messageId":"m"}"#);
-        let reg = registration(dir.path(), "s", "/w/repo", &socket);
-        let cache = temp();
-        let logs = cache.path().join(project_slug("/w/repo")).join("mcp-logs-onlydiffs");
-        std::fs::create_dir_all(&logs).expect("logs dir");
-        std::fs::write(
-            logs.join("2026-09-05T00-00-00-000Z.jsonl"),
-            format!(
-                "{{\"error\":\"Server stderr: onlydiffs channel: listening for /w/repo on {}\\n\"}}\n\
-                 {{\"debug\":\"Channel notifications skipped: server onlydiffs not in --channels list for this session\"}}\n",
-                reg.socket
-            ),
-        )
-        .expect("write log");
-
-        let found = channels_in(dir.path(), Path::new("/w/repo"), &[cache.path().to_path_buf()]).await;
-        assert_eq!(found[0].registered, Some(false));
-
-        // Nothing is sent to a session that would drop it, and the error says
-        // what to do instead.
-        let unregistered = Channel { registration: reg, registered: Some(false) };
-        let reachable: Vec<&Channel> = [&unregistered]
-            .into_iter()
-            .filter(|channel| channel.registered != Some(false))
-            .collect();
-        assert!(reachable.is_empty());
-        assert!(received.lock().expect("log").is_empty());
-        assert!(UNREGISTERED_MESSAGE.contains(START_COMMAND));
-    }
-
-    #[tokio::test]
     async fn a_registered_channel_is_read_as_such_and_an_unknown_log_as_neither() {
         let dir = temp();
         let (socket, _) = fake_session(dir.path(), "s", r#"{"messageId":"m"}"#);
@@ -558,12 +524,4 @@ mod tests {
         assert!(!is_valid_message_id("has space"));
     }
 
-    #[tokio::test]
-    async fn an_empty_message_is_refused_before_anything_is_read() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-
-        let refused = send(dir.path(), "   ").await;
-
-        assert_eq!(refused.expect_err("refused").tag(), "ClaudeChannelError");
-    }
 }

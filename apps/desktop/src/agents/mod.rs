@@ -1,7 +1,8 @@
 //! The coding agents running in the open repository.
 //!
-//! Local machine only for now: every check here reads this Mac's process
-//! table, sockets and CLIs.
+//! On this Mac, sessions are found in its process table, sockets and CLIs, and in its
+//! Rex panes. On an SSH host, only in Rex panes there: Rex on this Mac asks Rex on the
+//! host, so the host needs Rex running and has to be one of `rex hosts`.
 
 pub mod claude;
 pub mod codex;
@@ -14,21 +15,47 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use onlydiffs_core::services::paths;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::review::Place;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Agent {
     Claude,
     Codex,
+    /// Found only in a Rex pane, and reached only by typing into it.
+    OpenCode,
+    /// Google's `agy`; like OpenCode, found and reached only in a Rex pane.
+    Antigravity,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 2] = [Agent::Claude, Agent::Codex];
+    pub const ALL: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::OpenCode, Agent::Antigravity];
 
     pub fn name(self) -> &'static str {
         match self {
             Agent::Claude => "Claude",
             Agent::Codex => "Codex",
+            Agent::OpenCode => "OpenCode",
+            Agent::Antigravity => "Antigravity",
+        }
+    }
+
+    /// Why a message can't go to this agent other than typed into its Rex pane.
+    fn only_in_rex(self) -> String {
+        format!("{} takes messages only typed into its Rex pane.", self.name())
+    }
+}
+
+impl From<rex::Agent> for Agent {
+    fn from(agent: rex::Agent) -> Self {
+        match agent {
+            rex::Agent::Claude => Agent::Claude,
+            rex::Agent::Codex => Agent::Codex,
+            rex::Agent::OpenCode => Agent::OpenCode,
+            rex::Agent::Antigravity => Agent::Antigravity,
         }
     }
 }
@@ -159,30 +186,50 @@ fn note(reference: &LineReference, label: &str) -> Option<String> {
     }
 }
 
+/// The session picked to take a project's messages, kept with the project so it is picked
+/// again after a restart. It names one process: the same agent, pid and machine. Once that
+/// process is gone the pick matches nothing, and messages go nowhere until another is picked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pick {
+    pub agent: Agent,
+    pub pid: u32,
+    /// The SSH host it runs on; `None` for this Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+impl Pick {
+    pub fn of(choice: &SessionChoice) -> Self {
+        Self { agent: choice.tie.agent, pid: choice.tie.pid, host: choice.tie.host.clone() }
+    }
+
+    /// Whether `choice` is the session picked.
+    pub fn is(&self, choice: &SessionChoice) -> bool {
+        self.agent == choice.tie.agent && self.pid == choice.tie.pid && self.host == choice.tie.host
+    }
+}
+
 /// A session in another folder that a window has been tied to: its messages
 /// go there instead of to sessions in the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tie {
     pub agent: Agent,
     pub pid: u32,
+    /// On the SSH host this names; `None` for this Mac.
     pub cwd: PathBuf,
     /// The session's name (Claude) or the start of its conversation (Codex).
     pub title: Option<String>,
+    /// The SSH host it runs on, by the alias its project uses; `None` for this Mac.
+    pub host: Option<String>,
 }
 
 impl Tie {
-    /// `~/Developer/other`, for showing.
+    /// `~/Developer/other`, or `~/app on build-box`, for showing.
     pub fn folder(&self) -> String {
-        match std::env::var_os("HOME").map(PathBuf::from) {
-            Some(home) if self.cwd.starts_with(&home) => {
-                let rest = self.cwd.strip_prefix(&home).unwrap_or(&self.cwd);
-                if rest.as_os_str().is_empty() {
-                    "~".to_owned()
-                } else {
-                    format!("~/{}", rest.display())
-                }
-            }
-            _ => self.cwd.display().to_string(),
+        let path = crate::review::short_path(self.host.as_deref(), &self.cwd.to_string_lossy());
+        match &self.host {
+            Some(host) => format!("{path} on {host}"),
+            None => path,
         }
     }
 }
@@ -219,21 +266,69 @@ fn in_folders(cwd: &Path, folders: &[PathBuf]) -> bool {
             .any(|folder| paths::is_within(&paths::normalize(cwd), &paths::normalize(folder)))
 }
 
-/// The sessions working in `folders` (or in a folder below one), reachable or not, each
-/// agent newest first. With no folders, every reachable session on this Mac.
-pub async fn session_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
+/// The sessions working in `folders` (or in a folder below one), on whichever machine each
+/// folder is, reachable or not, each agent newest first. With no folders, every reachable
+/// session on this Mac.
+pub async fn session_choices(folders: &[Place]) -> Vec<SessionChoice> {
+    let here: Vec<PathBuf> =
+        folders.iter().filter(|folder| folder.host.is_none()).map(|folder| PathBuf::from(&folder.root)).collect();
+    let mut hosts: Vec<&str> = folders.iter().filter_map(|folder| folder.host.as_deref()).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    // A project only on hosts has nothing to look for here: no folders would mean anywhere.
+    let local = async {
+        if folders.is_empty() || !here.is_empty() { local_choices(&here).await } else { Vec::new() }
+    };
+    let remote = async {
+        let mut found = Vec::new();
+        for host in hosts {
+            let roots: Vec<PathBuf> = folders
+                .iter()
+                .filter(|folder| folder.host.as_deref() == Some(host))
+                .map(|folder| PathBuf::from(&folder.root))
+                .collect();
+            found.extend(host_choices(host, &roots).await);
+        }
+        found
+    };
+    let (mut choices, remote) = tokio::join!(local, remote);
+    choices.extend(remote);
+    choices
+}
+
+/// The agents in Rex panes on `host` working in `roots`, which are paths there. Rex not
+/// knowing the host, or not reaching it, only means there are none to find.
+async fn host_choices(host: &str, roots: &[PathBuf]) -> Vec<SessionChoice> {
+    let Ok(panes) = rex::discover_on(host).await else { return Vec::new() };
+    panes.iter().filter(|pane| in_folders(&pane.cwd, roots)).map(|pane| typed(pane, Some(host))).collect()
+}
+
+/// A session reached only by typing into its Rex pane.
+fn typed(pane: &rex::Session, host: Option<&str>) -> SessionChoice {
+    SessionChoice {
+        unavailable: None,
+        channel: false,
+        rex: Some(pane.pane()),
+        tie: Tie {
+            agent: pane.agent.into(),
+            pid: pane.pid,
+            cwd: pane.cwd.clone(),
+            title: pane.session_label.clone(),
+            host: host.map(str::to_owned),
+        },
+    }
+}
+
+/// The sessions on this Mac working in `folders`; with none, every reachable one.
+async fn local_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
     let (claude, codex, panes) =
         tokio::join!(claude::detect_all(), codex::detect_all(), rex::discover());
     // Rex missing or not running only means there is no second way in.
-    let panes: Vec<_> = panes
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|pane| pane.agent == rex::Agent::Claude)
-        .collect();
+    let panes = panes.unwrap_or_default();
     let in_rex = |pid: u32| {
         panes
             .iter()
-            .find(|pane| pane.pid == pid)
+            .find(|pane| pane.pid == pid && pane.agent == rex::Agent::Claude)
             .map(rex::Session::pane)
     };
     let mut ties = Vec::new();
@@ -269,24 +364,10 @@ pub async fn session_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
                         pid: s.pid,
                         cwd: s.cwd,
                         title: s.name,
+                        host: None,
                     },
                 }),
         );
-    }
-    for pane in panes.iter().filter(|pane| in_folders(&pane.cwd, folders)) {
-        if !ties.iter().any(|choice: &SessionChoice| choice.tie.pid == pane.pid) {
-            ties.push(SessionChoice {
-                unavailable: None,
-                channel: false,
-                rex: Some(pane.pane()),
-                tie: Tie {
-                    agent: Agent::Claude,
-                    pid: pane.pid,
-                    cwd: pane.cwd.clone(),
-                    title: pane.session_label.clone(),
-                },
-            });
-        }
     }
     if let codex::Detection::Sessions(sessions) = codex {
         ties.extend(
@@ -304,9 +385,16 @@ pub async fn session_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
                         pid: s.pid,
                         cwd: s.cwd,
                         title: s.preview,
+                        host: None,
                     },
                 }),
         );
+    }
+    // Any agent in a Rex pane not found another way can still be typed to.
+    for pane in panes.iter().filter(|pane| in_folders(&pane.cwd, folders)) {
+        if !ties.iter().any(|choice: &SessionChoice| choice.tie.pid == pane.pid) {
+            ties.push(typed(pane, None));
+        }
     }
     ties
 }
@@ -336,6 +424,7 @@ pub async fn tie_alive(tie: &Tie) -> bool {
             codex::detect_all().await,
             codex::Detection::Sessions(s) if s.iter().any(|s| s.pid == tie.pid && matches!(s.reach, codex::Reach::Ready { .. }))
         ),
+        Agent::OpenCode | Agent::Antigravity => false,
     }
 }
 
@@ -370,6 +459,7 @@ pub async fn deliver_to(tie: &Tie, message: &str) -> Result<String, String> {
             }
             codex::send(&mine, message).await?;
         }
+        Agent::OpenCode | Agent::Antigravity => return Err(tie.agent.only_in_rex()),
     }
     Ok(format!("{} · {}", tie.agent.name(), tie.folder()))
 }
@@ -389,6 +479,8 @@ pub async fn deliver_choice(choice: &SessionChoice, message: &str) -> Result<Str
     let agent = match choice.tie.agent {
         Agent::Claude => rex::Agent::Claude,
         Agent::Codex => rex::Agent::Codex,
+        Agent::OpenCode => rex::Agent::OpenCode,
+        Agent::Antigravity => rex::Agent::Antigravity,
     };
     rex::send(pane, agent, choice.tie.pid, message).await?;
     Ok(format!(
@@ -421,6 +513,7 @@ pub async fn deliver(agent: Agent, root: &Path, message: &str) -> Result<String,
             }
             codex::Detection::NotInstalled => Err("Codex is not installed.".into()),
         },
+        Agent::OpenCode | Agent::Antigravity => Err(agent.only_in_rex()),
     }
 }
 

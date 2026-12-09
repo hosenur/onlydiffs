@@ -51,12 +51,6 @@ impl Source {
         &self.text[self.line_range(line)]
     }
 
-    /// The line that byte `offset` is on.
-    /// Binary search over `line_starts`, so this is O(log lines).
-    #[cfg(test)]
-    pub fn line_of(&self, offset: usize) -> usize {
-        self.line_starts.partition_point(|&start| start <= offset) - 1
-    }
 }
 
 #[cfg(test)]
@@ -79,11 +73,4 @@ mod tests {
         assert_eq!(source.line(0), "");
     }
 
-    #[test]
-    fn a_byte_knows_its_line() {
-        let source = Source::new("ab\ncd\n");
-        assert_eq!(source.line_of(0), 0);
-        assert_eq!(source.line_of(2), 0); // the newline belongs to its line
-        assert_eq!(source.line_of(3), 1);
-    }
 }

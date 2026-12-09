@@ -25,7 +25,12 @@ tree-sitter-typescript = "0.23"
 tree-sitter-python = "0.25"
 tree-sitter-json = "0.24"
 tree-sitter-go = "0.25"
-tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "process"] }
+# 0.4 is not on crates.io yet; 0.3.8 there needs tree-sitter < 0.23. Pinned to the
+# commit nvim-treesitter uses.
+tree-sitter-kotlin = { git = "https://github.com/fwcd/tree-sitter-kotlin", rev = "d6af96d2e23ef0a8ff5ab512864378cf08fba311" }
+# `net`, `time`, `sync` and `macros` are for SSH (src/ssh): the askpass socket, connection
+# timeouts, and the agent transport's channels.
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "process", "net", "time", "sync", "macros"] }
 # The updater (src/update.rs): GitHub's release list, the archive, and its minisign signature.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 semver = "1"
