@@ -2,3 +2,6 @@
 channel = "1.99.1"
 profile = "minimal"
 components = ["rustfmt"]
+# The agent the app uploads to SSH hosts, built for each platform it supports
+# (scripts/build-agents.sh). Listed here so they come with the pinned toolchain.
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
