@@ -46,6 +46,7 @@ use ssh::host_key::UnknownHostKey;
 use rune::{App, AppSpec, ColorScheme, Latest, TextEdit, Titlebar};
 
 const WINDOW_SIZE: (f32, f32) = (960.0, 600.0);
+const SIDEBAR_WIDTH: u16 = 216;
 const MONO_FAMILY: &str = "Geist Mono";
 const MONO_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
@@ -87,6 +88,7 @@ struct State {
     /// Where settings are saved; `None` in tests and scenes, which never write.
     settings_path: Option<PathBuf>,
     settings_open: bool,
+    sidebar: rune_kit::shell::PaneState,
     /// Diff panes around the main one, how they are laid out, and which has focus (the
     /// main review is `panes::MAIN`). New panes split the focused one.
     panes: Vec<panes::DiffPane>,
@@ -337,6 +339,7 @@ impl State {
             settings: settings::Settings::default(),
             settings_path: None,
             settings_open: false,
+            sidebar: rune_kit::shell::PaneState::new(f32::from(SIDEBAR_WIDTH)),
             panes: Vec::new(),
             layout: panes::Node::default(),
             focused_pane: panes::MAIN,
@@ -666,6 +669,24 @@ impl State {
         }
     }
 
+    fn save_sidebar_width(&mut self) -> bool {
+        if self.sidebar.is_resizing() {
+            return false;
+        }
+        let width = self.sidebar.width() as u16;
+        if width == self.settings.sidebar_width.unwrap_or(SIDEBAR_WIDTH) {
+            return false;
+        }
+        self.settings.sidebar_width = Some(width);
+        if let Some(path) = &self.settings_path
+            && let Err(error) = self.settings.save(path)
+        {
+            self.error = Some(format!("Couldn't save settings: {error}"));
+            return true;
+        }
+        false
+    }
+
     /// Switches theme, and the window's light or dark appearance with it.
     fn set_theme(&mut self, id: &str, tx: &mut rune::Tx) {
         let theme = themes::find(id);
@@ -906,7 +927,7 @@ impl State {
     }
 
     fn poll(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.save_sidebar_width();
         if let Some(Ok(projects)) = self.recent_load.take()
             && self.projects != projects
         {
@@ -1460,6 +1481,7 @@ fn main() {
         let mut state = State::new(initial.clone());
         state.settings_path = settings_path.clone();
         state.settings = saved.clone();
+        state.sidebar = state.sidebar.with_width(f32::from(saved.sidebar_width.unwrap_or(SIDEBAR_WIDTH)));
         state.groq_key = TextEdit::new(saved.groq_api_key.clone().unwrap_or_default());
         state.verdicts_path = skip::Store::path();
         if let Some(path) = &state.verdicts_path {
@@ -1517,6 +1539,64 @@ mod tests {
     }
 
     #[test]
+    fn resizing_the_file_sidebar_moves_the_divider_and_saves_on_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        state.settings_path = Some(path.clone());
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let (x, y) = rt.find("sidebar-grip").expect("the Rune sidebar divider");
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 120.0, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar.width(), 336.0);
+        let (moved, _) = rt.find("sidebar-grip").unwrap();
+        assert!((moved - x - 120.0).abs() < 1.0, "the divider tracks the pointer");
+        rt.update(|s, _| { s.save_sidebar_width(); });
+        assert!(!path.exists(), "dragging does not write settings");
+
+        rt.pointer_up(x + 120.0, y);
+        rt.frame(2.0 / 60.0);
+        rt.update(|s, _| { s.save_sidebar_width(); });
+        assert_eq!(settings::Settings::load(&path).sidebar_width, Some(336));
+
+        let (x, y) = rt.find("sidebar-toggle").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.25);
+        assert!(!rt.state.sidebar.is_open());
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        assert!(rt.state.sidebar.is_open());
+        assert_eq!(rt.state.sidebar.width(), 336.0);
+    }
+
+    #[test]
+    fn an_empty_review_tree_offers_to_show_all_files() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        let repo = state.repo.as_mut().unwrap();
+        repo.files.retain(|file| file.path == "src/review/rules.rs");
+        state.skips.insert("src/review/rules.rs".into(), "Already reviewed".into());
+        state.rebuild_tree();
+        assert!(state.tree.is_empty());
+
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("file-tree-empty").is_some(), "the filtered tree explains why it is empty");
+        let (x, y) = rt.find("show-all-files").expect("a way out of the empty tree");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.show_all_files);
+        assert!(rt.state.tree.contains("src/review/rules.rs"));
+        assert!(rt.find("file-tree-empty").is_none());
+    }
+
+    #[test]
     fn the_layout_is_set_on_the_settings_page_and_keeps_the_file() {
         let mut state = State::new(String::new());
         fixture(&mut state);
@@ -1532,7 +1612,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("diff/src/review/rules.rs/false").is_some());
 
-        assert!(rt.find("split").is_none(), "the review has no layout switch");
+        assert!(rt.find("layout/split").is_none(), "the review has no layout switch");
         let (x, y) = rt.find("settings").expect("settings button");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);

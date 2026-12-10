@@ -29,6 +29,8 @@ From the repo root, use `bun run dev:desktop` for a single run. For rebuild and 
 watchexec --restart --watch apps/desktop/src --watch apps/desktop/assets --watch crates/core/src -- bun run dev:desktop
 ```
 
+Drag the file sidebar's right edge to resize it. Double-click the edge to reset its width, or use the sidebar button by the app name to hide or show it. Hover a file's icon to see its full path.
+
 ## Send review notes to a coding agent
 
 Click a line in a diff, write what you want, and press Return. OnlyDiffs looks for Claude Code, Codex, OpenCode and Antigravity working in the project's folders. If more than one is available, pick one in the composer.

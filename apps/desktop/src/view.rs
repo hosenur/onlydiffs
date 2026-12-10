@@ -12,12 +12,11 @@ use crate::engine::{Line, Row, RowKind, SplitRow};
 use crate::projects::folder_name;
 use crate::review::{Patch, Text};
 
-pub const TOOLBAR_HEIGHT: f32 = 36.0;
+pub const TOOLBAR_HEIGHT: f32 = rune_kit::shell::TOOLBAR_HEIGHT;
 const CONTROL_HEIGHT: f32 = 24.0;
 const ROW_HEIGHT: f32 = 19.0;
 const FILE_ROW_HEIGHT: f32 = 23.0;
 const PROJECT_BAR_HEIGHT: f32 = 34.0;
-const SIDEBAR_WIDTH: f32 = 216.0;
 /// How many projects the home page lists; the rest are a ⌘K away.
 const RECENT_PROJECTS: usize = 5;
 const PANEL_RADIUS: f32 = 8.0;
@@ -674,12 +673,15 @@ fn ssh_prompt_dialog(s: &State, prompt: &crate::ssh::PromptView, p: Palette) -> 
 }
 
 fn screen(s: &State, cx: &mut Cx<State>) -> El {
+    use rune_kit::shell::{SIDEBAR, SplitView};
+
     let p = Palette::of(s);
     let [top, right, bottom, left] = cx.safe_area();
     let chrome = cx.chrome_insets();
     cx.caption_color(p.text);
+    let repo = s.repo.as_ref().filter(|_| !s.home && !s.opening);
     let mut toolbar = row()
-        .key("toolbar")
+        .key("onlydiffs-toolbar")
         .h(TOOLBAR_HEIGHT)
         .pl(chrome.leading + 8.0)
         .pr(chrome.trailing + 6.0)
@@ -688,6 +690,23 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         .fill(p.base)
         .window_drag()
         .child(home_button(s, p))
+        .children(repo.map(|_| {
+            let title = if s.sidebar.is_open() { "Hide files" } else { "Show files" };
+            el().key("sidebar-toggle")
+                .role("button")
+                .label(title)
+                .help(title)
+                .expanded(s.sidebar.is_open())
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.0, 1.0, p.accent)
+                .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
+                .center()
+                .radius(4.0)
+                .hover(p.hover)
+                .child(icon(&SIDEBAR, 16.0).color(p.text).a11y_hidden())
+                .on_press(|s: &mut State| s.sidebar.toggle())
+        }))
         .child(el().grow(1.0));
     let settings_button = button(
         "settings",
@@ -697,7 +716,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         |s| if s.settings_open { s.close_settings() } else { s.open_settings() },
     )
     .help("Settings  ⌘,");
-    if let Some(repo) = s.repo.as_ref().filter(|_| !s.home) {
+    if let Some(repo) = repo {
         toolbar = toolbar
             .child(
                 label(crate::review::display(s.host.as_deref(), &repo.repo_path), p.muted)
@@ -725,11 +744,10 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         .pr(right)
         .pb(bottom)
         .pl(left)
-        .fill(p.base)
-        .child(toolbar);
+        .fill(p.base);
     // Opening a project or folder: the orb in place of whatever was there.
     if s.opening {
-        return window.child(
+        return window.child(toolbar).child(
             col()
                 .key("loading-repository")
                 .role("status")
@@ -742,16 +760,17 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
                 .child(label("Opening…", p.muted)),
         );
     }
-    if let Some(error) = &s.error {
-        window = window.child(
+    let error = || {
+        s.error.as_ref().map(|error| {
             label(error.clone(), p.removed)
                 .key("repository-error")
                 .px(8.0)
                 .py(2.0)
-                .truncate(),
-        );
-    }
-    let Some(repo) = s.repo.as_ref().filter(|_| !s.home) else {
+                .truncate()
+        })
+    };
+    let Some(repo) = repo else {
+        window = window.child(toolbar).children(error());
         if s.settings_open {
             return window.child(
                 row()
@@ -772,7 +791,6 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
     let repo_name = project.map_or_else(|| folder_name(&repo.repo_path), |project| &project.name);
     let sidebar = col()
         .key("sidebar")
-        .w(SIDEBAR_WIDTH)
         .h_full()
         .min_h(0.0)
         .fill(p.base)
@@ -880,7 +898,27 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
                 }),
         )
         .children(skipped_row(s, p))
-        .child(file_tree(s, p));
+        .child(if !s.settings.show_all_files && s.tree.is_empty() {
+            let title = if repo.files.is_empty() { "No changed files" } else { "No files left to review" };
+            let detail = if repo.files.is_empty() {
+                "The working tree is clean."
+            } else {
+                "This view hides ignored and staged files."
+            };
+            col()
+                .key("file-tree-empty")
+                .w_full()
+                .px(8.0)
+                .py(10.0)
+                .gap(6.0)
+                .child(label(title, p.text).wrap())
+                .child(label(detail, p.muted).wrap())
+                .child(button("show-all-files", "Show all files", ButtonStyle::Plain, p, |s| {
+                    s.set_show_all_files(true);
+                }))
+        } else {
+            file_tree(s, p)
+        });
     let file = s.main_file();
     let main = match file {
         Some(file) => review_panel(p)
@@ -899,21 +937,37 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         )),
     };
     let review = if s.settings_open { settings_page(s, p) } else { panes(s, main, p) };
+    let mut kit = rune_kit::Kit::neutral(p.theme.dark);
+    kit.c.bg_deep = p.base;
+    kit.c.bg_base = p.base;
+    kit.c.border_muted = p.border;
+    kit.c.border_focus = p.accent;
+    let shell = SplitView::new(review)
+        .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar)
+        .hide_sidebar_toggle()
+        .flat_main(true)
+        .frame_inset(0.0)
+        .grip_tab_stop(true)
+        .grip_labels("Resize file sidebar", "Resize inspector")
+        .reduced_motion(cx.is_reduced_motion())
+        .build(&kit);
     window
         .child(
-            row()
+            el()
                 .key("workspace")
                 .w_full()
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .gap(3.0)
                 .pl(PANEL_INSET)
                 .pr(PANEL_INSET)
                 .pb(PANEL_INSET)
-                .child(sidebar)
-                .child(review),
+                .child(shell)
+                // The shell reserves this band on both sides. Keep the existing
+                // window-wide controls above it, in place of two separate toolbars.
+                .child(toolbar.pin(Some(0.0), Some(0.0), Some(0.0), None).raise()),
         )
+        .children(error())
         .child(project_tabs(s, p))
 }
 
@@ -2372,11 +2426,13 @@ fn file_tree(s: &State, p: Palette) -> El {
             let item = if node.dir {
                 let open = tree_row.expanded.unwrap_or(false);
                 TreeItem::new(node.name.clone())
-                    .leading(icon(crate::file_icon::folder_shown(&node.path, open, p.theme.dark), 14.0).a11y_hidden())
+                    .leading(icon(crate::file_icon::folder_shown(&node.path, open, p.theme.dark), 14.0)
+                        .help(node.path.clone()).a11y_hidden())
             } else {
                 let path = node.path.clone();
                 TreeItem::new(node.name.clone()).leading(
                     icon(crate::file_icon::for_path(&node.path, p.theme.dark), 14.0)
+                        .help(node.path.clone())
                         .a11y_hidden()
                         .key("file-glyph")
                         .on_press(move |s: &mut State| s.open_path(&path)),

@@ -46,6 +46,8 @@ pub struct Settings {
     /// Whether the sidebar lists every file in the folder, or only the changed files that
     /// need review.
     pub show_all_files: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
     /// For picking the changed files that likely need no review; kept in plain text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub groq_api_key: Option<String>,
@@ -111,6 +113,7 @@ mod tests {
             theme: Some("sonoran-dusk".into()),
             ssh_hosts: vec![SshHostEntry { alias: "build-box".into(), args: vec!["-p".into(), "2222".into()] }],
             show_all_files: true,
+            sidebar_width: Some(360),
             groq_api_key: Some("gsk_test".into()),
         };
         settings.save(&path).unwrap();
