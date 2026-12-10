@@ -1,16 +1,13 @@
-//! The app's themes: Vesper, then the 41 themes copied from Rex into `assets/themes.json`.
-//! They ship with the app, so nothing here needs Rex installed. On first run the app starts in the theme Rex is set to, when Rex is
-//! there and its theme is one of these.
+//! Built-in palettes adapted from Vesper, Rosé Pine and Catppuccin.
 
-use std::process::Command;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
 
 pub const VESPER: &str = "vesper";
 
-/// Code colours. Rex themes take them from their terminal palette.
-#[derive(Debug, Deserialize)]
+/// Code colours.
+#[derive(Clone, Debug, Deserialize)]
 pub struct Syntax {
     pub keyword: String,
     pub comment: String,
@@ -19,9 +16,15 @@ pub struct Syntax {
     pub function: String,
     pub builtin: String,
     pub text: String,
+    #[serde(default = "default_italic_comments")]
+    pub italic_comments: bool,
 }
 
-#[derive(Debug, Deserialize)]
+fn default_italic_comments() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Theme {
     pub id: String,
     pub name: String,
@@ -59,38 +62,32 @@ const VESPER_JSON: &str = r##"{
     }
 }"##;
 
-/// Every theme: Vesper first, then Rex's in Rex's order.
 pub fn all() -> &'static [Theme] {
     static THEMES: OnceLock<Vec<Theme>> = OnceLock::new();
     THEMES.get_or_init(|| {
-        let vesper: Theme = serde_json::from_str(VESPER_JSON).expect("Vesper parses");
-        let rex: Vec<Theme> = serde_json::from_str(include_str!("../assets/themes.json"))
-            .expect("assets/themes.json parses");
-        std::iter::once(vesper).chain(rex).collect()
+        let mut themes = vec![serde_json::from_str(VESPER_JSON).expect("Vesper parses")];
+        let palettes: Vec<Theme> = serde_json::from_str(include_str!("../assets/theme-palettes.json"))
+            .expect("the bundled palettes parse");
+        for theme in palettes {
+            if theme.id.starts_with("rose-pine") {
+                // Rosé Pine publishes each palette with and without italics.
+                let mut plain = theme.clone();
+                plain.id.push_str("-no-italics");
+                plain.name.push_str(" (no italics)");
+                plain.syntax.italic_comments = false;
+                themes.extend([theme, plain]);
+            } else {
+                themes.push(theme);
+            }
+        }
+        themes
     })
 }
 
-/// The theme called `id`, or Vesper for one this build doesn't have.
-pub fn find(id: &str) -> &'static Theme {
+pub fn find(id: Option<&str>) -> &'static Theme {
     let themes = all();
+    let id = id.unwrap_or(VESPER);
     themes.iter().find(|theme| theme.id == id).unwrap_or(&themes[0])
-}
-
-/// The theme Rex is set to for the system's current appearance, when Rex is installed and
-/// it is one of ours.
-pub fn rex_choice() -> Option<String> {
-    let dark = defaults(&["-g", "AppleInterfaceStyle"]).is_some_and(|style| style == "Dark");
-    let key = if dark { "Workspace.darkThemeID" } else { "Workspace.lightThemeID" };
-    let id = defaults(&["com.superlogical.rex", key])?;
-    all().iter().any(|theme| theme.id == id).then_some(id)
-}
-
-fn defaults(args: &[&str]) -> Option<String> {
-    let out = Command::new("/usr/bin/defaults").arg("read").args(args).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]
@@ -98,19 +95,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_theme_parses_with_valid_colours() {
+    fn every_official_variant_has_a_valid_palette() {
         let themes = all();
-        assert_eq!(themes[0].id, VESPER);
-        assert!(themes.len() > 40, "Rex's themes are bundled");
+        assert_eq!(themes.iter().map(|theme| theme.id.as_str()).collect::<Vec<_>>(), [
+            VESPER,
+            "rose-pine", "rose-pine-no-italics",
+            "rose-pine-moon", "rose-pine-moon-no-italics",
+            "rose-pine-dawn", "rose-pine-dawn-no-italics",
+            "catppuccin-latte", "catppuccin-frappe", "catppuccin-macchiato", "catppuccin-mocha",
+        ]);
+        assert_eq!(find(None).id, VESPER);
+        assert_eq!(find(Some("solarized-light")).id, VESPER);
+        assert_eq!(find(Some(VESPER)).accent, "#ffc799");
         for theme in themes {
             for value in [
-                &theme.base, &theme.surface, &theme.border, &theme.text, &theme.accent,
-                &theme.selection, &theme.added_bg, &theme.syntax.comment, &theme.syntax.string,
+                &theme.base, &theme.surface, &theme.border, &theme.input, &theme.selected,
+                &theme.hover, &theme.text, &theme.muted, &theme.accent, &theme.accent_hover,
+                &theme.on_accent, &theme.selection, &theme.added, &theme.added_bg, &theme.removed,
+                &theme.removed_bg, &theme.syntax.keyword, &theme.syntax.comment, &theme.syntax.string,
+                &theme.syntax.number, &theme.syntax.function, &theme.syntax.builtin, &theme.syntax.text,
             ] {
                 assert!(rune::color::hex(value).is_some(), "{}: {value}", theme.id);
             }
         }
-        assert_eq!(find("sonoran-dusk").accent, "#e8a860");
-        assert_eq!(find("no-such-theme").id, VESPER);
+    }
+
+    #[test]
+    fn rose_pine_no_italics_keeps_the_same_palette() {
+        use crate::syntax::theme::{HighlightMap, style};
+
+        let comment = HighlightMap::new(&["comment"]).get(0).unwrap();
+        for id in ["rose-pine", "rose-pine-moon", "rose-pine-dawn"] {
+            let standard = find(Some(id));
+            let plain = find(Some(&format!("{id}-no-italics")));
+            assert_ne!(standard.id, plain.id);
+            assert_eq!((&standard.base, standard.dark), (&plain.base, plain.dark));
+            let (color, italic) = style(comment, &standard.syntax);
+            assert!(italic);
+            assert_eq!(style(comment, &plain.syntax), (color, false));
+        }
     }
 }

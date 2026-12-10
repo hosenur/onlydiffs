@@ -1,0 +1,86 @@
+[
+  {
+    "id": "rose-pine", "name": "Rosé Pine", "dark": true,
+    "base": "#191724", "surface": "#1f1d2e", "border": "#26233a", "input": "#232034",
+    "selected": "#26233a", "hover": "#242134", "text": "#e0def4", "muted": "#908caa",
+    "accent": "#ebbcba", "accent_hover": "#f6c9c7", "on_accent": "#191724",
+    "selection": "#6e6a8655", "added": "#9ccfd8", "added_bg": "#9ccfd81c",
+    "removed": "#eb6f92", "removed_bg": "#eb6f921c",
+    "syntax": {
+      "keyword": "#c4a7e7", "comment": "#908caa", "string": "#f6c177", "number": "#ebbcba",
+      "function": "#9ccfd8", "builtin": "#eb6f92", "text": "#e0def4"
+    }
+  },
+  {
+    "id": "rose-pine-moon", "name": "Rosé Pine Moon", "dark": true,
+    "base": "#232136", "surface": "#2a273f", "border": "#393552", "input": "#322e49",
+    "selected": "#393552", "hover": "#322e49", "text": "#e0def4", "muted": "#908caa",
+    "accent": "#ea9a97", "accent_hover": "#f0aba9", "on_accent": "#232136",
+    "selection": "#817c9c55", "added": "#9ccfd8", "added_bg": "#9ccfd81c",
+    "removed": "#eb6f92", "removed_bg": "#eb6f921c",
+    "syntax": {
+      "keyword": "#c4a7e7", "comment": "#908caa", "string": "#f6c177", "number": "#ea9a97",
+      "function": "#9ccfd8", "builtin": "#eb6f92", "text": "#e0def4"
+    }
+  },
+  {
+    "id": "rose-pine-dawn", "name": "Rosé Pine Dawn", "dark": false,
+    "base": "#faf4ed", "surface": "#fffaf3", "border": "#dfdad9", "input": "#f2e9e1",
+    "selected": "#eee2e1", "hover": "#f2e9e1", "text": "#575279", "muted": "#6e6a86",
+    "accent": "#965051", "accent_hover": "#87474c", "on_accent": "#fffaf3",
+    "selection": "#907aa94d", "added": "#326e77", "added_bg": "#56949f25",
+    "removed": "#b4637a", "removed_bg": "#b4637a25",
+    "syntax": {
+      "keyword": "#795f98", "comment": "#797593", "string": "#93621c", "number": "#985354",
+      "function": "#286983", "builtin": "#a44865", "text": "#575279"
+    }
+  },
+  {
+    "id": "catppuccin-latte", "name": "Catppuccin Latte", "dark": false,
+    "base": "#e6e9ef", "surface": "#eff1f5", "border": "#ccd0da", "input": "#dce0e8",
+    "selected": "#e2daf1", "hover": "#dce0e8", "text": "#4c4f69", "muted": "#5c5f77",
+    "accent": "#7633cb", "accent_hover": "#672cb5", "on_accent": "#f8f9fb",
+    "selection": "#8839ef26", "added": "#2f7725", "added_bg": "#40a02b25",
+    "removed": "#d20f39", "removed_bg": "#d20f3920",
+    "syntax": {
+      "keyword": "#7633cb", "comment": "#6c6f85", "string": "#2f7725", "number": "#a84b17",
+      "function": "#1c56cb", "builtin": "#15767c", "text": "#4c4f69"
+    }
+  },
+  {
+    "id": "catppuccin-frappe", "name": "Catppuccin Frappé", "dark": true,
+    "base": "#292c3c", "surface": "#303446", "border": "#414559", "input": "#303446",
+    "selected": "#3c4053", "hover": "#383c50", "text": "#c6d0f5", "muted": "#a5adce",
+    "accent": "#ca9ee6", "accent_hover": "#d7b5eb", "on_accent": "#232634",
+    "selection": "#ca9ee640", "added": "#a6d189", "added_bg": "#a6d1891c",
+    "removed": "#e78284", "removed_bg": "#e782841c",
+    "syntax": {
+      "keyword": "#ca9ee6", "comment": "#949cbb", "string": "#a6d189", "number": "#ef9f76",
+      "function": "#8caaee", "builtin": "#81c8be", "text": "#c6d0f5"
+    }
+  },
+  {
+    "id": "catppuccin-macchiato", "name": "Catppuccin Macchiato", "dark": true,
+    "base": "#1e2030", "surface": "#24273a", "border": "#363a4f", "input": "#24273a",
+    "selected": "#363a4f", "hover": "#2d3044", "text": "#cad3f5", "muted": "#a5adcb",
+    "accent": "#c6a0f6", "accent_hover": "#d3b6f8", "on_accent": "#181926",
+    "selection": "#c6a0f640", "added": "#a6da95", "added_bg": "#a6da951c",
+    "removed": "#ed8796", "removed_bg": "#ed87961c",
+    "syntax": {
+      "keyword": "#c6a0f6", "comment": "#939ab7", "string": "#a6da95", "number": "#f5a97f",
+      "function": "#8aadf4", "builtin": "#8bd5ca", "text": "#cad3f5"
+    }
+  },
+  {
+    "id": "catppuccin-mocha", "name": "Catppuccin Mocha", "dark": true,
+    "base": "#181825", "surface": "#1e1e2e", "border": "#313244", "input": "#1e1e2e",
+    "selected": "#313244", "hover": "#282939", "text": "#cdd6f4", "muted": "#a6adc8",
+    "accent": "#cba6f7", "accent_hover": "#d7bcfa", "on_accent": "#11111b",
+    "selection": "#cba6f740", "added": "#a6e3a1", "added_bg": "#a6e3a11c",
+    "removed": "#f38ba8", "removed_bg": "#f38ba81c",
+    "syntax": {
+      "keyword": "#cba6f7", "comment": "#9399b2", "string": "#a6e3a1", "number": "#fab387",
+      "function": "#89b4fa", "builtin": "#94e2d5", "text": "#cdd6f4"
+    }
+  }
+]

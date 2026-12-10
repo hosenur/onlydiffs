@@ -687,35 +687,29 @@ impl State {
         false
     }
 
-    /// Switches theme, and the window's light or dark appearance with it.
-    fn set_theme(&mut self, id: &str, tx: &mut rune::Tx) {
-        let theme = themes::find(id);
-        tx.set_color_scheme(if theme.dark { ColorScheme::Dark } else { ColorScheme::Light });
-        self.settings.theme = Some(theme.id.clone());
-        if let Some(path) = &self.settings_path
-            && let Err(error) = self.settings.save(path)
-        {
-            self.error = Some(format!("Couldn't save settings: {error}"));
-        }
-    }
-
-    /// The theme picker: Vesper, then Rex's dark themes, then its light ones.
     fn choose_theme(&mut self, tx: &mut rune::Tx) {
-        let current = self.settings.theme.clone().unwrap_or_else(|| themes::VESPER.into());
+        let current = themes::find(self.settings.theme.as_deref());
         let item = |theme: &themes::Theme| {
-            rune::PopupItem::new(theme.id.clone(), theme.name.clone()).checked(theme.id == current)
+            rune::PopupItem::new(theme.id.clone(), theme.name.clone()).checked(theme.id == current.id)
         };
-        let all = themes::all();
+        let themes = themes::all();
         let menu = rune::PopupMenu::new()
-            .item(item(&all[0]))
+            .item(item(&themes[0]))
             .separator()
-            .items(all[1..].iter().filter(|theme| theme.dark).map(item))
+            .items(themes.iter().filter(|theme| theme.id.starts_with("rose-pine")).map(item))
             .separator()
-            .items(all[1..].iter().filter(|theme| !theme.dark).map(item))
-            .selected(current);
+            .items(themes.iter().filter(|theme| theme.id.starts_with("catppuccin")).map(item))
+            .selected(current.id.as_str());
         tx.popup_menu(menu, "theme-choice", |s: &mut State, picked, tx| {
             if let Some(id) = picked {
-                s.set_theme(id, tx);
+                let theme = themes::find(Some(id));
+                tx.set_color_scheme(if theme.dark { ColorScheme::Dark } else { ColorScheme::Light });
+                s.settings.theme = Some(theme.id.clone());
+                if let Some(path) = &s.settings_path
+                    && let Err(error) = s.settings.save(path)
+                {
+                    s.error = Some(format!("Couldn't save settings: {error}"));
+                }
             }
         });
     }
@@ -1101,7 +1095,7 @@ fn fixture(state: &mut State) {
     });
     state.selected = Some(0);
     state.patch = Some(Ok(Patch::Text(review::Text {
-        diff: engine::diff_texts(before, after, engine::CONTEXT_LINES),
+        diff: engine::diff_texts(before, after),
         old: syntax::highlight("src/review/rules.rs", before),
         new: syntax::highlight("src/review/rules.rs", after),
     })));
@@ -1196,11 +1190,7 @@ fn split_fixture(state: &mut State) {
     state.settings.diff_layout = settings::DiffLayout::Split;
     let before = "## Command line\n\nonlydiffs projects list\nonlydiffs projects remove PROJECT\n```\n\nA short line:\nTest the repository services from the repo root, with a local\n";
     let after = "## Command line\n\nonlydiffs projects list\nonlydiffs projects remove PROJECT\nonlydiffs sessions [FOLDER ...]\nonlydiffs rex-sessions\n```\n\n`PROJECT` is a project's ID or a name only one project has, and removing one never touches the folders on disk.\n\n## Develop\n";
-    state.patch = Some(Ok(Patch::plain(engine::diff_texts(
-        before,
-        after,
-        engine::CONTEXT_LINES,
-    ))));
+    state.patch = Some(Ok(Patch::plain(engine::diff_texts(before, after))));
 }
 
 fn palette_fixture(state: &mut State) {
@@ -1229,7 +1219,7 @@ fn long_fixture(state: &mut State) {
     panes_fixture(state);
     let before: String = (1..=300).map(|i| format!("line {i}\n")).collect();
     let after: String = (1..=300).map(|i| format!("line {i}{}\n", if i % 7 == 0 { " changed" } else { "" })).collect();
-    state.patch = Some(Ok(Patch::plain(engine::diff_texts(&before, &after, 300))));
+    state.patch = Some(Ok(Patch::plain(engine::diff_texts(&before, &after))));
 }
 
 fn zoomed_fixture(state: &mut State) {
@@ -1238,9 +1228,9 @@ fn zoomed_fixture(state: &mut State) {
     state.toggle_zoom(id);
 }
 
-fn rex_fixture(state: &mut State) {
+fn vesper_fixture(state: &mut State) {
     panes_fixture(state);
-    state.settings.theme = Some("sonoran-dusk".into());
+    state.settings.theme = Some(themes::VESPER.into());
 }
 
 fn commit_fixture(state: &mut State) {
@@ -1248,11 +1238,6 @@ fn commit_fixture(state: &mut State) {
     state.sessions = Some(Vec::new());
     state.open_commit_dialog(None);
     state.commit_dialog.as_mut().unwrap().message = TextEdit::new("Raise the review threshold for config changes");
-}
-
-fn light_fixture(state: &mut State) {
-    settings_fixture(state);
-    state.settings.theme = Some("porcelain-morning".into());
 }
 
 /// The picker with hosts added and a project on one of them.
@@ -1359,14 +1344,14 @@ fn main() {
         .as_deref()
         .map(settings::Settings::load)
         .unwrap_or_default();
-    if saved.theme.is_none() {
-        // First run: start in Rex's theme when Rex is here, else Vesper, and keep it.
-        saved.theme = Some(themes::rex_choice().unwrap_or_else(|| themes::VESPER.into()));
+    let theme = themes::find(saved.theme.as_deref());
+    if saved.theme.as_deref() != Some(theme.id.as_str()) {
+        saved.theme = Some(theme.id.clone());
         if let Some(path) = &settings_path {
             let _ = saved.save(path);
         }
     }
-    let dark = themes::find(saved.theme.as_deref().unwrap_or(themes::VESPER)).dark;
+    let dark = theme.dark;
     let app = App::new(AppSpec::<State> {
         families: ("Inter", MONO_FAMILY),
         setup: Some(|state, waker| {
@@ -1435,11 +1420,10 @@ fn main() {
             }),
             ("panes", panes_fixture),
             ("settings", settings_fixture),
-            ("rex-theme", rex_fixture),
+            ("vesper", vesper_fixture),
             ("main-focused", main_focused_fixture),
             ("long", long_fixture),
             ("zoomed", zoomed_fixture),
-            ("light-theme", light_fixture),
             ("commit", commit_fixture),
             ("rex-route", rex_route_fixture),
             ("projects", projects_fixture),
@@ -2103,10 +2087,14 @@ mod tests {
     }
 
     #[test]
-    fn a_theme_is_picked_from_the_settings_page() {
+    fn settings_show_all_variants_and_save_the_chosen_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
         let mut state = State::new(String::new());
         fixture(&mut state);
         state.settings_open = true;
+        state.settings_path = Some(path.clone());
+        state.settings.theme = Some("solarized-light".into());
         let mut rt = Runtime::new(
             state,
             view::view,
@@ -2117,16 +2105,22 @@ mod tests {
             },
         );
         rt.frame(0.0);
-        let (x, y) = rt.find("theme-choice").expect("the theme button");
+        let (x, y) = rt.find("theme-choice").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        let menu = rt.popup_menu().expect("the theme menu");
-        assert!(menu.find("vesper").is_some_and(|item| item.is_checked()));
-        assert!(menu.find("sonoran-dusk").is_some());
-        rt.resolve_popup(Some("sonoran-dusk")).unwrap();
+        let menu = rt.popup_menu().unwrap();
+        assert!(menu.find(themes::VESPER).is_some_and(|item| item.is_checked()));
+        for theme in themes::all() {
+            assert!(menu.find(&theme.id).is_some(), "{} is in the picker", theme.name);
+        }
+        rt.resolve_popup(Some("rose-pine-dawn-no-italics")).unwrap();
         rt.frame(2.0 / 60.0);
-        assert_eq!(rt.state.settings.theme.as_deref(), Some("sonoran-dusk"));
+        let saved = settings::Settings::load(&path);
+        assert_eq!(saved.theme.as_deref(), Some("rose-pine-dawn-no-italics"));
+        let theme = themes::find(saved.theme.as_deref());
+        assert!(!theme.dark);
+        assert!(!theme.syntax.italic_comments);
     }
 
     /// Sends a real message to a Claude session working in `ONLYDIFFS_LIVE_REPO`, over its

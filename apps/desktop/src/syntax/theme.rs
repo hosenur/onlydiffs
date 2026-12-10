@@ -56,7 +56,7 @@ pub fn style(id: HighlightId, syntax: &crate::themes::Syntax) -> (Color, bool) {
         _ => &syntax.text,
     };
     let color = rune::color::hex(value).unwrap_or(Color::WHITE);
-    (color, key(id) == "comment")
+    (color, key(id) == "comment" && syntax.italic_comments)
 }
 
 /// For each capture in a language's rules, the slot that colours it, or

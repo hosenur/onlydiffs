@@ -21,7 +21,7 @@ cd apps/desktop
 cargo run --locked
 ```
 
-It builds with the toolchain pinned in `apps/desktop/rust-toolchain.toml` and opens on your projects. A project is a name and one or more Git folders. Open one to see its staged, unstaged and untracked changes; the review follows the folder as files change. Right-click a file to open its diff in a new pane to the right of the focused pane or below it, one file per pane; drag the dividers to resize. Press ⌘K for the command palette, and ⌘, for settings: the theme (Vesper or one of 41 themes copied from Rex; a new install starts in the theme Rex is set to, if Rex is installed) and the diff layout (unified or split). Set `ONLYDIFFS_REPO_PATH=/path/to/repo` to skip the projects screen.
+It builds with the toolchain pinned in `apps/desktop/rust-toolchain.toml` and opens on your projects. A project is a name and one or more Git folders. Open one to see its staged, unstaged and untracked changes; the review follows the folder as files change. Right-click a file to open its diff in a new pane to the right of the focused pane or below it, one file per pane; drag the dividers to resize. Press ⌘K for the command palette and ⌘, for settings. Pick Vesper (the default), Rosé Pine (main, Moon, or Dawn, each with a no-italics option), or Catppuccin (Latte, Frappé, Macchiato, or Mocha). Unified and split diffs both show every line, including unchanged lines. Set `ONLYDIFFS_REPO_PATH=/path/to/repo` to skip the projects screen.
 
 From the repo root, use `bun run dev:desktop` for a single run. For rebuild and restart on save, install `watchexec` with `brew install watchexec`, then run:
 

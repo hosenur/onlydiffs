@@ -8,7 +8,7 @@ use rune::{
 
 use crate::State;
 use crate::agents::{LineReference, SessionChoice};
-use crate::engine::{Line, Row, RowKind, SplitRow};
+use crate::engine::{Line, RowKind, SplitRow};
 use crate::projects::folder_name;
 use crate::review::{Patch, Text};
 
@@ -47,9 +47,7 @@ struct Palette {
 }
 
 impl Palette {
-    /// The palette of the theme chosen in settings.
-    fn of(s: &State) -> Self {
-        let theme = crate::themes::find(s.settings.theme.as_deref().unwrap_or(crate::themes::VESPER));
+    fn for_theme(theme: &'static crate::themes::Theme) -> Self {
         let color = |value: &str| hex(value).unwrap_or(Color::WHITE);
         let accent = color(&theme.accent);
         Self {
@@ -130,19 +128,19 @@ fn path_input(s: &State, p: Palette) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let screen = screen(s, cx);
+    let p = Palette::for_theme(crate::themes::find(s.settings.theme.as_deref()));
     el().key("root")
         .w_full()
         .h_full()
-        .child(screen)
-        .children(s.palette.as_ref().map(|open| command_palette(s, open, Palette::of(s))))
-        .children(s.commit_dialog.as_ref().map(|dialog| commit_dialog(s, dialog, Palette::of(s))))
-        .children(s.host_key.as_ref().map(|ask| host_key_dialog(ask, Palette::of(s))))
-        .children(s.ssh_prompt.as_ref().map(|prompt| ssh_prompt_dialog(s, prompt, Palette::of(s))))
-        .children(s.new_project.as_ref().map(|dialog| new_project_dialog(dialog, Palette::of(s))))
-        .children(s.confirm_skips.as_ref().map(|confirm| confirm_skips_dialog(confirm, Palette::of(s))))
+        .child(screen(s, cx, p))
+        .children(s.palette.as_ref().map(|open| command_palette(s, open, p)))
+        .children(s.commit_dialog.as_ref().map(|dialog| commit_dialog(s, dialog, p)))
+        .children(s.host_key.as_ref().map(|ask| host_key_dialog(ask, p)))
+        .children(s.ssh_prompt.as_ref().map(|prompt| ssh_prompt_dialog(s, prompt, p)))
+        .children(s.new_project.as_ref().map(|dialog| new_project_dialog(dialog, p)))
+        .children(s.confirm_skips.as_ref().map(|confirm| confirm_skips_dialog(confirm, p)))
         // After New Project, which can open it on top of itself.
-        .children(s.add_host.as_ref().map(|add| add_host_dialog(add, Palette::of(s))))
+        .children(s.add_host.as_ref().map(|add| add_host_dialog(add, p)))
 }
 
 /// A one-line text field in the app's style.
@@ -672,10 +670,9 @@ fn ssh_prompt_dialog(s: &State, prompt: &crate::ssh::PromptView, p: Palette) -> 
     scrim("ssh-prompt-scrim", panel)
 }
 
-fn screen(s: &State, cx: &mut Cx<State>) -> El {
+fn screen(s: &State, cx: &mut Cx<State>, p: Palette) -> El {
     use rune_kit::shell::{SIDEBAR, SplitView};
 
-    let p = Palette::of(s);
     let [top, right, bottom, left] = cx.safe_area();
     let chrome = cx.chrome_insets();
     cx.caption_color(p.text);
@@ -940,7 +937,8 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
     let mut kit = rune_kit::Kit::neutral(p.theme.dark);
     kit.c.bg_deep = p.base;
     kit.c.bg_base = p.base;
-    kit.c.border_muted = p.border;
+    // SplitView's straight sidebar seam would show behind the review panel's rounded corners.
+    kit.c.border_muted = Color::TRANSPARENT;
     kit.c.border_focus = p.accent;
     let shell = SplitView::new(review)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar)
@@ -1343,22 +1341,20 @@ fn diff(s: &State, shown: Shown, p: Palette) -> El {
                 };
                 if split {
                     match patch.split.get(i) {
-                        Some(SplitRow::Pair { left, right }) => row()
+                        Some(SplitRow { left, right }) => row()
                             .w_full()
                             .h(ROW_HEIGHT)
                             .child(line(left.as_ref(), true, at, p).grow(1.0))
                             .child(el().w(1.0).h_full().fill(p.border))
                             .child(line(right.as_ref(), false, at, p).grow(1.0)),
-                        Some(SplitRow::Fold { hidden }) => fold(*hidden, p),
                         None => el(),
                     }
                 } else {
                     match patch.rows.get(i) {
-                        Some(Row::Line(value)) => row()
+                        Some(value) => row()
                             .w_full()
                             .h(ROW_HEIGHT)
                             .child(line(Some(value), false, at, p).grow(1.0)),
-                        Some(Row::Fold { hidden }) => fold(*hidden, p),
                         None => el(),
                     }
                 }
@@ -1388,22 +1384,6 @@ fn diff(s: &State, shown: Shown, p: Palette) -> El {
         // under it, the composer is the bottom and rounds them instead.
         .clip_corners(if round_bottom { BOTTOM_CORNERS } else { [0.0; 4] })
         .child(rows)
-}
-
-fn fold(hidden: u32, p: Palette) -> El {
-    row()
-        .h(ROW_HEIGHT)
-        .w_full()
-        .px(7.0)
-        .center_y()
-        .fill(p.surface)
-        .child(label(
-            format!(
-                "···  {hidden} unchanged {}",
-                if hidden == 1 { "line" } else { "lines" }
-            ),
-            p.muted,
-        ))
 }
 
 /// The file a diff row belongs to, and the line the composer is open on.
@@ -2018,7 +1998,7 @@ fn settings_page(s: &State, p: Palette) -> El {
                 .child(text("Appearance").font(SMALL).color(p.muted).pt(14.0).pb(2.0))
                 .child(setting(
                     "Theme",
-                    "Vesper, or one of the themes from Rex. New installs start in the theme Rex is set to.",
+                    "Vesper, Rosé Pine, or Catppuccin. Vesper is the default.",
                     theme_choice(p),
                 ))
                 .child(text("Diffs").font(SMALL).color(p.muted).pt(14.0).pb(2.0))
@@ -2104,7 +2084,6 @@ fn settings_page(s: &State, p: Palette) -> El {
         )
 }
 
-/// The button that opens the theme menu, showing the theme in use.
 fn theme_choice(p: Palette) -> El {
     row()
         .key("theme-choice")

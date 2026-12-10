@@ -39,7 +39,7 @@ impl DiffLayout {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub diff_layout: DiffLayout,
-    /// A theme id from `themes::all`; `None` until the first run picks one.
+    /// The selected theme's id. Missing or retired themes fall back to Vesper.
     pub theme: Option<String>,
     /// SSH hosts opened from the app, with the options each was added with.
     pub ssh_hosts: Vec<SshHostEntry>,
@@ -110,7 +110,7 @@ mod tests {
         assert_eq!(Settings::load(&path), Settings::default());
         let settings = Settings {
             diff_layout: DiffLayout::Split,
-            theme: Some("sonoran-dusk".into()),
+            theme: Some(crate::themes::VESPER.into()),
             ssh_hosts: vec![SshHostEntry { alias: "build-box".into(), args: vec!["-p".into(), "2222".into()] }],
             show_all_files: true,
             sidebar_width: Some(360),

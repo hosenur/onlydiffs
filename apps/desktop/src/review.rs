@@ -250,7 +250,7 @@ pub fn load_patch(place: &Place, file: &FileChange) -> Result<Patch, String> {
     let new = contents.new_contents.as_deref().unwrap_or_default();
     let old_path = file.old_path.as_deref().unwrap_or(&file.path);
     Ok(Patch::Text(Text {
-        diff: engine::diff_texts(old, new, engine::CONTEXT_LINES),
+        diff: engine::diff_texts(old, new),
         old: syntax::highlight(old_path, old),
         new: syntax::highlight(&file.path, new),
     }))
@@ -324,10 +324,7 @@ mod tests {
             let lines: Vec<_> = diff
                 .rows
                 .iter()
-                .filter_map(|row| match row {
-                    engine::Row::Line(line) => Some(line.text.as_str()),
-                    engine::Row::Fold { .. } => None,
-                })
+                .map(|line| line.text.as_str())
                 .collect();
             assert_eq!(lines, [removed, added]);
         }

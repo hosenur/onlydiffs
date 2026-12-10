@@ -30,6 +30,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/onlydiffs "$app/Contents/MacOS/onlydiffs"
 cp assets/icon.icns "$app/Contents/Resources/icon.icns"
+cp assets/THEME-LICENSES "$app/Contents/Resources/THEME-LICENSES"
 
 triples="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin"
 mkdir -p "$app/Contents/Resources/agents"

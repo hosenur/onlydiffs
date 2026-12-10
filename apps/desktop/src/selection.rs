@@ -1,7 +1,7 @@
 //! A text selection in a diff, as a reference: the lines it spans and exactly what it took.
 
 use crate::agents::LineReference;
-use crate::engine::{Line, Row, RowKind, SplitRow};
+use crate::engine::{Line, RowKind};
 use crate::review::Patch;
 use crate::State;
 
@@ -28,15 +28,10 @@ impl State {
         let lines: Vec<&Line> = (first..=last)
             .filter_map(|index| {
                 if split {
-                    match patch.split.get(index)? {
-                        SplitRow::Pair { left: l, right: r } => if left { l.as_ref() } else { r.as_ref() },
-                        SplitRow::Fold { .. } => None,
-                    }
+                    let row = patch.split.get(index)?;
+                    if left { row.left.as_ref() } else { row.right.as_ref() }
                 } else {
-                    match patch.rows.get(index)? {
-                        Row::Line(line) => Some(line),
-                        Row::Fold { .. } => None,
-                    }
+                    patch.rows.get(index)
                 }
             })
             .collect();

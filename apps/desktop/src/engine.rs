@@ -15,9 +15,6 @@ use std::ops::Range;
 
 use imara_diff::{Algorithm, Diff, InternedInput, sources::lines};
 
-/// Unchanged lines kept on each side of a hunk, as `git diff` does by default.
-pub const CONTEXT_LINES: u32 = 3;
-
 /// One change: lines `old` of the old text were replaced by lines `new` of the
 /// new one. Ranges are zero-based line indices; an empty range is a pure
 /// insertion or deletion at that position.
@@ -77,21 +74,13 @@ pub struct Line {
     pub changes: Vec<std::ops::Range<usize>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Row {
-    Line(Line),
-    /// Unchanged lines that are folded away between two hunks, or before the
-    /// first or after the last.
-    Fold { hidden: u32 },
-}
-
 /// One row of the side-by-side layout: the old version on the left, the new
 /// on the right. A side is empty where the other version has a line it
 /// does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SplitRow {
-    Pair { left: Option<Line>, right: Option<Line> },
-    Fold { hidden: u32 },
+pub struct SplitRow {
+    pub left: Option<Line>,
+    pub right: Option<Line>,
 }
 
 /// A file's diff, ready to draw.
@@ -99,7 +88,7 @@ pub enum SplitRow {
 pub struct FileDiff {
     pub hunks: Vec<Hunk>,
     /// Stacked: removed lines above the added lines that replace them.
-    pub rows: Vec<Row>,
+    pub rows: Vec<Line>,
     /// Side by side: the same diff as pairs of old and new lines.
     pub split: Vec<SplitRow>,
     pub additions: u32,
@@ -109,31 +98,30 @@ pub struct FileDiff {
 /// A file with no changes, every line shown: what opening an unchanged file
 /// from the project tree displays.
 pub fn plain(text: &str) -> FileDiff {
-    let rows: Vec<Row> = split_lines(text)
+    let rows: Vec<Line> = split_lines(text)
         .into_iter()
         .enumerate()
         .map(|(ix, line)| {
             let number = Some(ix as u32 + 1);
-            Row::Line(Line {
+            Line {
                 kind: RowKind::Context,
                 old_number: number,
                 new_number: number,
                 text: line.trim_end_matches(['\n', '\r']).to_owned(),
                 changes: Vec::new(),
-            })
+            }
         })
         .collect();
     let split = side_by_side(&rows);
     FileDiff { hunks: Vec::new(), rows, split, additions: 0, deletions: 0 }
 }
 
-/// Diffs `old` against `new` and lays the result out as rows, keeping
-/// `context` unchanged lines around each hunk and folding the rest.
-pub fn diff_texts(old: &str, new: &str, context: u32) -> FileDiff {
+/// Diffs `old` against `new`, keeping every line of both versions.
+pub fn diff_texts(old: &str, new: &str) -> FileDiff {
     let hunks = compute_hunks(old, new);
     let old_lines = split_lines(old);
     let new_lines = split_lines(new);
-    let mut rows = layout(&old_lines, &new_lines, &hunks, context);
+    let mut rows = layout(&old_lines, &new_lines, &hunks);
     mark_word_changes(&mut rows);
     FileDiff {
         additions: hunks.iter().map(Hunk::added_lines).sum(),
@@ -146,34 +134,27 @@ pub fn diff_texts(old: &str, new: &str, context: u32) -> FileDiff {
 
 /// Fills in `changes` for each removed line and the added line it pairs
 /// with — the same pairing the side-by-side layout uses.
-fn mark_word_changes(rows: &mut [Row]) {
+fn mark_word_changes(rows: &mut [Line]) {
     let mut at = 0;
     while at < rows.len() {
-        let is = |row: &Row, kind: RowKind| matches!(row, Row::Line(l) if l.kind == kind);
-        if !is(&rows[at], RowKind::Removed) {
+        if rows[at].kind != RowKind::Removed {
             at += 1;
             continue;
         }
         let removed_start = at;
-        while at < rows.len() && is(&rows[at], RowKind::Removed) {
+        while at < rows.len() && rows[at].kind == RowKind::Removed {
             at += 1;
         }
         let added_start = at;
-        while at < rows.len() && is(&rows[at], RowKind::Added) {
+        while at < rows.len() && rows[at].kind == RowKind::Added {
             at += 1;
         }
         let pairs = (added_start - removed_start).min(at - added_start);
         for offset in 0..pairs {
-            let (Row::Line(old), Row::Line(new)) = (&rows[removed_start + offset], &rows[added_start + offset]) else {
-                continue;
-            };
+            let (old, new) = (&rows[removed_start + offset], &rows[added_start + offset]);
             let (old_changes, new_changes) = word_changes(&old.text, &new.text);
-            if let Row::Line(old) = &mut rows[removed_start + offset] {
-                old.changes = old_changes;
-            }
-            if let Row::Line(new) = &mut rows[added_start + offset] {
-                new.changes = new_changes;
-            }
+            rows[removed_start + offset].changes = old_changes;
+            rows[added_start + offset].changes = new_changes;
         }
     }
 }
@@ -274,7 +255,7 @@ pub fn word_changes(old: &str, new: &str) -> (Vec<std::ops::Range<usize>>, Vec<s
 /// the added lines that follow them — the first removed beside the first
 /// added — and whichever side runs out first is left empty below, so a line
 /// and its replacement sit level.
-pub fn side_by_side(rows: &[Row]) -> Vec<SplitRow> {
+pub fn side_by_side(rows: &[Line]) -> Vec<SplitRow> {
     let mut out = Vec::new();
     let mut removed: Vec<Line> = Vec::new();
     let mut added: Vec<Line> = Vec::new();
@@ -283,29 +264,23 @@ pub fn side_by_side(rows: &[Row]) -> Vec<SplitRow> {
         let mut left = removed.drain(..);
         let mut right = added.drain(..);
         for _ in 0..count {
-            out.push(SplitRow::Pair { left: left.next(), right: right.next() });
+            out.push(SplitRow { left: left.next(), right: right.next() });
         }
     };
-    for row in rows {
-        match row {
-            Row::Fold { hidden } => {
-                flush(&mut out, &mut removed, &mut added);
-                out.push(SplitRow::Fold { hidden: *hidden });
-            }
-            Row::Line(line) => match line.kind {
-                RowKind::Removed => {
-                    // A removal after additions starts a new run.
-                    if !added.is_empty() {
-                        flush(&mut out, &mut removed, &mut added);
-                    }
-                    removed.push(line.clone());
-                }
-                RowKind::Added => added.push(line.clone()),
-                RowKind::Context => {
+    for line in rows {
+        match line.kind {
+            RowKind::Removed => {
+                // A removal after additions starts a new run.
+                if !added.is_empty() {
                     flush(&mut out, &mut removed, &mut added);
-                    out.push(SplitRow::Pair { left: Some(line.clone()), right: Some(line.clone()) });
                 }
-            },
+                removed.push(line.clone());
+            }
+            RowKind::Added => added.push(line.clone()),
+            RowKind::Context => {
+                flush(&mut out, &mut removed, &mut added);
+                out.push(SplitRow { left: Some(line.clone()), right: Some(line.clone()) });
+            }
         }
     }
     flush(&mut out, &mut removed, &mut added);
@@ -316,7 +291,7 @@ fn strip_terminator(line: &str) -> String {
     line.trim_end_matches(['\n', '\r']).to_owned()
 }
 
-fn layout(old_lines: &[&str], new_lines: &[&str], hunks: &[Hunk], context: u32) -> Vec<Row> {
+fn layout(old_lines: &[&str], new_lines: &[&str], hunks: &[Hunk]) -> Vec<Line> {
     let mut rows = Vec::new();
     // The next old/new line not yet emitted. Unchanged regions advance both
     // together, so the gap between them stays constant outside a hunk.
@@ -324,71 +299,47 @@ fn layout(old_lines: &[&str], new_lines: &[&str], hunks: &[Hunk], context: u32) 
     let mut new_at: u32 = 0;
     let old_len = old_lines.len() as u32;
 
-    let push_context = |rows: &mut Vec<Row>, old_ix: u32, new_ix: u32| {
-        rows.push(Row::Line(Line {
+    let push_context = |rows: &mut Vec<Line>, old_ix: u32, new_ix: u32| {
+        rows.push(Line {
             kind: RowKind::Context,
             old_number: Some(old_ix + 1),
             new_number: Some(new_ix + 1),
             text: strip_terminator(old_lines[old_ix as usize]),
             changes: Vec::new(),
-        }));
+        });
     };
 
-    for (index, hunk) in hunks.iter().enumerate() {
-        // Unchanged lines between the previous position and this hunk: show
-        // up to `context` after the previous hunk and before this one, and
-        // fold whatever is left in the middle. Before the first hunk there is
-        // no previous one to trail.
+    for hunk in hunks {
         let gap = hunk.old.start - old_at;
-        let lead = if index == 0 { 0 } else { context.min(gap) };
-        let trail = context.min(gap - lead);
-        let hidden = gap - lead - trail;
-
-        for offset in 0..lead {
-            push_context(&mut rows, old_at + offset, new_at + offset);
-        }
-        if hidden > 0 {
-            rows.push(Row::Fold { hidden });
-        }
-        for offset in (gap - trail)..gap {
+        for offset in 0..gap {
             push_context(&mut rows, old_at + offset, new_at + offset);
         }
 
         for old_ix in hunk.old.clone() {
-            rows.push(Row::Line(Line {
+            rows.push(Line {
                 kind: RowKind::Removed,
                 old_number: Some(old_ix + 1),
                 new_number: None,
                 text: strip_terminator(old_lines[old_ix as usize]),
                 changes: Vec::new(),
-            }));
+            });
         }
         for new_ix in hunk.new.clone() {
-            rows.push(Row::Line(Line {
+            rows.push(Line {
                 kind: RowKind::Added,
                 old_number: None,
                 new_number: Some(new_ix + 1),
                 text: strip_terminator(new_lines[new_ix as usize]),
                 changes: Vec::new(),
-            }));
+            });
         }
 
         old_at = hunk.old.end;
         new_at = hunk.new.end;
     }
 
-    // After the last hunk: `context` lines, then fold the rest.
-    if !hunks.is_empty() {
-        let remaining = old_len - old_at;
-        let shown = context.min(remaining);
-        for offset in 0..shown {
-            push_context(&mut rows, old_at + offset, new_at + offset);
-        }
-        if remaining > shown {
-            rows.push(Row::Fold {
-                hidden: remaining - shown,
-            });
-        }
+    for offset in 0..(old_len - old_at) {
+        push_context(&mut rows, old_at + offset, new_at + offset);
     }
 
     rows
@@ -400,12 +351,9 @@ mod tests {
     fn pairs(diff: &super::FileDiff) -> Vec<String> {
         diff.split
             .iter()
-            .map(|row| match row {
-                super::SplitRow::Fold { hidden } => format!("⋯{hidden}"),
-                super::SplitRow::Pair { left, right } => {
-                    let side = |line: &Option<super::Line>| line.as_ref().map_or("·".to_owned(), |l| l.text.clone());
-                    format!("{} | {}", side(left), side(right))
-                }
+            .map(|row| {
+                let side = |line: &Option<super::Line>| line.as_ref().map_or("·".to_owned(), |l| l.text.clone());
+                format!("{} | {}", side(&row.left), side(&row.right))
             })
             .collect()
     }
@@ -424,45 +372,46 @@ mod tests {
 
     #[test]
     fn a_diff_marks_words_on_paired_lines_only() {
-        let diff = super::diff_texts("a\nconst N = 5;\nz\n", "a\nconst N = 1;\nextra\nz\n", 3);
+        let diff = diff_texts("a\nconst N = 5;\nz\n", "a\nconst N = 1;\nextra\nz\n");
         let marked: Vec<_> = diff
             .rows
             .iter()
-            .filter_map(|row| match row {
-                super::Row::Line(l) if !l.changes.is_empty() => Some((l.kind, l.text[l.changes[0].clone()].to_owned())),
-                _ => None,
-            })
+            .filter(|line| !line.changes.is_empty())
+            .map(|line| (line.kind, line.text[line.changes[0].clone()].to_owned()))
             .collect();
         assert_eq!(marked, [(super::RowKind::Removed, "5".to_owned()), (super::RowKind::Added, "1".to_owned())]);
     }
 
     #[test]
     fn a_changed_line_sits_beside_its_replacement() {
-        let diff = super::diff_texts("a\nb\nc\n", "a\nB\nc\n", 3);
+        let diff = diff_texts("a\nb\nc\n", "a\nB\nc\n");
         assert_eq!(pairs(&diff), ["a | a", "b | B", "c | c"]);
     }
 
     #[test]
     fn an_uneven_change_leaves_the_short_side_empty() {
-        let diff = super::diff_texts("a\nb\nz\n", "a\nx\ny\nw\nz\n", 3);
+        let diff = diff_texts("a\nb\nz\n", "a\nx\ny\nw\nz\n");
         assert_eq!(pairs(&diff), ["a | a", "b | x", "· | y", "· | w", "z | z"]);
-        let diff = super::diff_texts("a\nb\nc\nz\n", "a\nz\n", 3);
+        let diff = diff_texts("a\nb\nc\nz\n", "a\nz\n");
         assert_eq!(pairs(&diff), ["a | a", "b | ·", "c | ·", "z | z"]);
     }
 
     #[test]
-    fn folds_carry_over() {
+    fn split_diffs_keep_all_lines_on_both_sides() {
         let old: String = (1..=20).map(|n| format!("{n}\n")).collect();
         let new = old.replace("10\n", "ten\n");
-        let diff = super::diff_texts(&old, &new, 1);
-        assert_eq!(pairs(&diff), ["⋯8", "9 | 9", "10 | ten", "11 | 11", "⋯9"]);
+        let diff = diff_texts(&old, &new);
+        let expected: Vec<_> = (1..=20)
+            .map(|n| if n == 10 { "10 | ten".to_owned() } else { format!("{n} | {n}") })
+            .collect();
+        assert_eq!(pairs(&diff), expected);
     }
 
     #[test]
     fn a_plain_file_shows_every_line_numbered() {
         let file = plain("a\nb\n");
         assert_eq!(file.rows.len(), 2);
-        assert!(matches!(&file.rows[1], Row::Line(l) if l.text == "b" && l.new_number == Some(2)));
+        assert_eq!((&*file.rows[1].text, file.rows[1].new_number), ("b", Some(2)));
     }
 
     use super::*;
@@ -470,44 +419,38 @@ mod tests {
     fn kinds(diff: &FileDiff) -> Vec<String> {
         diff.rows
             .iter()
-            .map(|row| match row {
-                Row::Line(line) => {
-                    let mark = match line.kind {
-                        RowKind::Context => ' ',
-                        RowKind::Added => '+',
-                        RowKind::Removed => '-',
-                    };
-                    format!("{mark}{}", line.text)
-                }
-                Row::Fold { hidden } => format!("~{hidden}"),
+            .map(|line| {
+                let mark = match line.kind {
+                    RowKind::Context => ' ',
+                    RowKind::Added => '+',
+                    RowKind::Removed => '-',
+                };
+                format!("{mark}{}", line.text)
             })
             .collect()
     }
 
     #[test]
-    fn identical_texts_have_no_rows() {
-        let diff = diff_texts("a\nb\n", "a\nb\n", CONTEXT_LINES);
+    fn identical_texts_show_the_full_file_without_hunks() {
+        let diff = diff_texts("a\nb\n", "a\nb\n");
         assert!(diff.hunks.is_empty());
-        assert!(diff.rows.is_empty());
+        assert_eq!(diff, plain("a\nb\n"));
     }
 
     #[test]
     fn a_changed_line_is_a_removal_then_an_addition() {
-        let diff = diff_texts("a\nb\nc\n", "a\nB\nc\n", CONTEXT_LINES);
+        let diff = diff_texts("a\nb\nc\n", "a\nB\nc\n");
         assert_eq!(kinds(&diff), [" a", "-b", "+B", " c"]);
         assert_eq!((diff.additions, diff.deletions), (1, 1));
     }
 
     #[test]
     fn line_numbers_follow_each_side() {
-        let diff = diff_texts("a\nb\nc\n", "a\nx\ny\nc\n", CONTEXT_LINES);
+        let diff = diff_texts("a\nb\nc\n", "a\nx\ny\nc\n");
         let numbers: Vec<_> = diff
             .rows
             .iter()
-            .filter_map(|row| match row {
-                Row::Line(line) => Some((line.old_number, line.new_number)),
-                Row::Fold { .. } => None,
-            })
+            .map(|line| (line.old_number, line.new_number))
             .collect();
         assert_eq!(
             numbers,
@@ -522,49 +465,38 @@ mod tests {
     }
 
     #[test]
-    fn distant_unchanged_lines_fold() {
-        let old: String = (1..=20).map(|n| format!("{n}\n")).collect();
-        let new = old.replace("10\n", "ten\n");
-        let diff = diff_texts(&old, &new, 3);
-        assert_eq!(
-            kinds(&diff),
-            ["~6", " 7", " 8", " 9", "-10", "+ten", " 11", " 12", " 13", "~7"]
-        );
-    }
-
-    #[test]
-    fn close_hunks_share_their_context() {
-        let old: String = (1..=10).map(|n| format!("{n}\n")).collect();
-        let new = old.replace("3\n", "three\n").replace("6\n", "six\n");
-        let diff = diff_texts(&old, &new, 3);
-        // Two unchanged lines between the hunks: shown, not folded.
-        assert_eq!(
-            kinds(&diff),
-            [" 1", " 2", "-3", "+three", " 4", " 5", "-6", "+six", " 7", " 8", " 9", "~1"]
-        );
+    fn unified_diffs_keep_context_before_between_and_after_hunks() {
+        let old: String = (1..=40).map(|n| format!("{n}\n")).collect();
+        let new = old.replace("\n10\n", "\nten\n").replace("\n30\n", "\nthirty\n");
+        let diff = diff_texts(&old, &new);
+        assert_eq!(diff.hunks.len(), 2);
+        assert_eq!(diff.rows.len(), 42);
+        for side in [|line: &Line| line.old_number, |line: &Line| line.new_number] {
+            assert_eq!(diff.rows.iter().filter_map(side).collect::<Vec<_>>(), (1..=40).collect::<Vec<_>>());
+        }
     }
 
     #[test]
     fn a_new_file_is_all_additions() {
-        let diff = diff_texts("", "one\ntwo", CONTEXT_LINES);
+        let diff = diff_texts("", "one\ntwo");
         assert_eq!(kinds(&diff), ["+one", "+two"]);
     }
 
     #[test]
     fn a_deleted_file_is_all_removals() {
-        let diff = diff_texts("one\ntwo\n", "", CONTEXT_LINES);
+        let diff = diff_texts("one\ntwo\n", "");
         assert_eq!(kinds(&diff), ["-one", "-two"]);
     }
 
     #[test]
     fn a_missing_final_newline_is_a_change() {
-        let diff = diff_texts("a\nb\n", "a\nb", CONTEXT_LINES);
+        let diff = diff_texts("a\nb\n", "a\nb");
         assert_eq!(kinds(&diff), [" a", "-b", "+b"]);
     }
 
     #[test]
     fn crlf_terminators_are_not_shown() {
-        let diff = diff_texts("a\r\nb\r\n", "a\r\nc\r\n", CONTEXT_LINES);
+        let diff = diff_texts("a\r\nb\r\n", "a\r\nc\r\n");
         assert_eq!(kinds(&diff), [" a", "-b", "+c"]);
     }
 
@@ -576,7 +508,7 @@ mod tests {
         // reads as one whole function.
         let old = "fn a() {\n    1\n}\n\nfn c() {\n    3\n}\n";
         let new = "fn a() {\n    1\n}\n\nfn b() {\n    2\n}\n\nfn c() {\n    3\n}\n";
-        let diff = diff_texts(old, new, 0);
+        let diff = diff_texts(old, new);
         assert_eq!(diff.hunks, [Hunk { old: 4..4, new: 4..8 }]);
     }
 }
