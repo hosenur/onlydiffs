@@ -1481,26 +1481,33 @@ fn claude_status(s: &State, p: Palette) -> El {
     let (label, detail) = match (&s.sessions, s.target(), ready.len()) {
         (None, _, _) => ("Agents · checking…".to_owned(), String::new()),
         (_, Some(target), _) => (
-            format!("{} · {}", target.tie.agent.name(), session_name(target)),
+            if target.route() == "Herdr" {
+                format!("{} · {} · Herdr", target.tie.agent.name(), session_name(target))
+            } else {
+                format!("{} · {}", target.tie.agent.name(), session_name(target))
+            },
             format!(
                 "Messages go to pid {} in {}, {}.",
                 target.tie.pid,
                 target.tie.folder(),
-                if target.channel {
-                    "over the onlydiffs channel"
-                } else {
-                    "typed into its Rex pane"
+                match target.route() {
+                    "channel" => "over the onlydiffs channel",
+                    "Herdr" => "submitted to its terminal via Herdr",
+                    _ => "typed into its Rex pane",
                 }
             ),
         ),
+        (_, None, _) if s.picked_session().is_some_and(|choice| choice.unavailable.is_some()) => {
+            let choice = s.picked_session().expect("a picked session");
+            (
+                format!("{} · not reachable", choice.tie.agent.name()),
+                choice.unavailable.unwrap_or_default().to_owned(),
+            )
+        }
         (_, None, 0) => match found.first() {
             Some(choice) => (
                 format!("{} · not reachable", choice.tie.agent.name()),
-                format!(
-                    "{}\n\n{}",
-                    choice.unavailable.unwrap_or_default(),
-                    crate::agents::claude::explain_unreachable(&[])
-                ),
+                choice.unavailable.unwrap_or_default().to_owned(),
             ),
             None => (
                 "No agent session".to_owned(),
@@ -1511,9 +1518,9 @@ fn claude_status(s: &State, p: Palette) -> El {
     };
     // Which agent, and Rex beside it when a message would be typed into its pane: a session
     // with the onlydiffs channel takes it there, even when it runs in Rex.
-    let shown = s.target().or(found.first().copied());
+    let shown = s.target().or(s.picked_session()).or(found.first().copied());
     let agent_icon = shown.map(|choice| agent_icon(choice.tie.agent, 14.0, p.text).key("agent-icon"));
-    let via_rex = s.target().is_some_and(|target| !target.channel && target.rex.is_some());
+    let via_rex = s.target().is_some_and(|target| target.route() == "Rex");
     row()
         .key("claude-status")
         .role("status")
@@ -1541,13 +1548,18 @@ fn label_text(value: String, color: Color) -> El {
 fn composer(s: &State, p: Palette) -> El {
     let ready = s.ready_sessions();
     let target = s.target();
-    let chips = (ready.len() > 1).then(|| {
-        row().gap(3.0).children(ready.iter().map(|choice| {
+    let chips = (ready.len() > 1 || (target.is_none() && !ready.is_empty())).then(|| {
+        row().gap(3.0).children(ready.iter().enumerate().map(|(index, choice)| {
             let pid = choice.tie.pid;
             let pick = crate::agents::Pick::of(choice);
             let picked = target.is_some_and(|target| pick.is(target));
             let name = chip_name(choice, &ready);
-            row().key(format!("session/{pid}"))
+            let key = if ready[..index].iter().any(|other| other.tie.pid == pid) {
+                format!("session/{pid}/{index}")
+            } else {
+                format!("session/{pid}")
+            };
+            row().key(key)
                 .role("radio")
                 .label(name.clone())
                 .checked(picked)

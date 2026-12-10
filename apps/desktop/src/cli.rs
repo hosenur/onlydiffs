@@ -20,7 +20,7 @@ onlydiffs skips FOLDER
 onlydiffs check-update
 
 PROJECT is a project ID or an unambiguous name. Removing a project or folder never touches the folders on disk.
-`sessions` lists the agent sessions working in FOLDERs, or every reachable one here when none are given. A FOLDER on an SSH host is written HOST:PATH; it is looked for in the Rex panes there.
+`sessions` lists the agent sessions working in FOLDERs, or every reachable one here when none are given. A FOLDER on an SSH host is written HOST:PATH; it is looked for through Rex and herdr-core.
 `rex-sessions` lists Claude Code, Codex, OpenCode and Antigravity (`agy`) running directly in Rex panes here, or on HOST through Rex.
 `skips` asks Groq, with the key from Settings, to score every changed file in FOLDER (HOST:PATH on a host) for review, without saving the verdicts.
 `check-update` says whether a newer release is out, without installing it.";
@@ -48,6 +48,7 @@ pub fn run(args: Vec<String>) -> Option<i32> {
                     "reachable": choice.unavailable.is_none(),
                     "route": choice.route(),
                     "rex_block": choice.rex.as_ref().map(|pane| &pane.block_id),
+                    "herdr_terminal": choice.herdr.as_ref().map(|target| target.address()),
                     "unavailable": choice.unavailable,
                 })
             })

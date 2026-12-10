@@ -69,17 +69,17 @@ impl State {
             return;
         }
         let mut menu = PopupMenu::new();
-        for choice in &ready {
+        for (index, choice) in ready.iter().enumerate() {
             menu = menu.item(PopupItem::new(
-                choice.tie.pid.to_string(),
+                index.to_string(),
                 format!("Ask {} to commit", crate::view::session_name(choice)),
             ));
         }
         menu = menu.separator().item(PopupItem::new("myself", "Write the message myself…"));
         tx.popup_menu(menu, "commit", move |s: &mut State, picked, _| match picked {
             Some("myself") => s.open_commit_dialog(None),
-            Some(pid) => {
-                if let Some(choice) = ready.iter().find(|choice| choice.tie.pid.to_string() == pid) {
+            Some(index) => {
+                if let Some(choice) = index.parse::<usize>().ok().and_then(|index| ready.get(index)) {
                     s.choose(crate::agents::Pick::of(choice));
                     s.ask_to_commit(choice.clone());
                 }

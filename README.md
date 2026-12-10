@@ -23,9 +23,19 @@ cargo run --locked
 
 It builds with the toolchain pinned in `apps/desktop/rust-toolchain.toml` and opens on your projects. A project is a name and one or more Git folders. Open one to see its staged, unstaged and untracked changes; the review follows the folder as files change. Right-click a file to open its diff in a new pane to the right of the focused pane or below it, one file per pane; drag the dividers to resize. Press ⌘K for the command palette, and ⌘, for settings: the theme (Vesper or one of 41 themes copied from Rex; a new install starts in the theme Rex is set to, if Rex is installed) and the diff layout (unified or split). Set `ONLYDIFFS_REPO_PATH=/path/to/repo` to skip the projects screen.
 
-## Talk to Claude Code
+From the repo root, use `bun run dev:desktop` for a single run. For rebuild and restart on save, install `watchexec` with `brew install watchexec`, then run:
 
-Click a line in a diff, write what you want, and press Return. The message goes to the Claude Code session working in the project, through the onlydiffs channel. Build the channel once and register it:
+```sh
+watchexec --restart --watch apps/desktop/src --watch apps/desktop/assets --watch crates/core/src -- bun run dev:desktop
+```
+
+## Send review notes to a coding agent
+
+Click a line in a diff, write what you want, and press Return. OnlyDiffs looks for Claude Code, Codex, OpenCode and Antigravity working in the project's folders. If more than one is available, pick one in the composer.
+
+Agents running in [Rex](https://www.superlogical.com/rex), [Herdr TUI](https://herdr.dev/tui/), or the [Herdr desktop app](https://herdr.dev/) can receive messages without Claude Channels. Keep the terminal server running and start the agent in the project folder or a subfolder. OnlyDiffs finds local Herdr TUI sessions and herdr-core terminals, including terminals on machines already connected to herdr-core. For a remote project, use a host alias that matches the machine's name or SSH target in Herdr. The desktop app needs the agent to report its status so OnlyDiffs can avoid typing into a dialog or shell.
+
+For Claude Code outside a supported terminal, build and register the OnlyDiffs channel once:
 
 ```sh
 cargo build --locked --release --manifest-path crates/Cargo.toml -p onlydiffs-agent
@@ -38,7 +48,7 @@ Then start Claude Code in the repository with the channel loaded:
 claude --dangerously-load-development-channels server:onlydiffs
 ```
 
-Only sessions working in one of the project's folders count. The toolbar shows whether one can take a message; with more than one, the composer asks which.
+When the channel is available, OnlyDiffs prefers it because it acknowledges delivery. Herdr submits the prompt through the terminal; it doesn't confirm that the agent processed it. If Herdr says the agent is blocked, answer it in Herdr before sending.
 
 ## Command line
 
@@ -55,7 +65,7 @@ onlydiffs sessions [FOLDER ...]
 onlydiffs rex-sessions
 ```
 
-`PROJECT` is a project's ID or a name only one project has. Removing a project or a folder never touches the folders on disk. `sessions` lists the Claude Code sessions working in the given folders, or every one it can message when none are given. `rex-sessions` lists Claude Code, Codex and OpenCode running directly in local [Rex](https://www.superlogical.com/rex) panes; it reads only foreground process metadata, and does not start Rex, send input, or look inside tmux or Zellij.
+`PROJECT` is a project's ID or a name only one project has. Removing a project or a folder never touches the folders on disk. `sessions` lists agents working in the given folders, or reachable local agents when no folder is given. Use `HOST:PATH` for a remote folder. The output reports the delivery route and, for Herdr, the pane ID or terminal address. `rex-sessions` lists agents running directly in Rex panes; it reads only foreground process metadata and does not start Rex or send input.
 
 ## Develop
 

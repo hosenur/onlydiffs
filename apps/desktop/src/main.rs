@@ -731,12 +731,26 @@ impl State {
 
     /// Where a message would go: the picked session, or the only one there is.
     fn target(&self) -> Option<&SessionChoice> {
+        if let Some(picked) = self.picked_session() {
+            // A blocked agent is still the selected agent. Never redirect to a different pane.
+            return picked.unavailable.is_none().then_some(picked);
+        }
         let ready = self.ready_sessions();
-        ready
-            .iter()
-            .find(|choice| self.chosen.as_ref().is_some_and(|pick| pick.is(choice)))
-            .or_else(|| (ready.len() == 1).then(|| &ready[0]))
-            .copied()
+        (ready.len() == 1).then(|| ready[0])
+    }
+
+    fn picked_session(&self) -> Option<&SessionChoice> {
+        let pick = self.chosen.as_ref()?;
+        self.sessions.iter().flatten().find(|choice| pick.is(choice))
+    }
+
+    fn agent_unavailable(&self) -> Option<&'static str> {
+        self.picked_session().and_then(|choice| choice.unavailable).or_else(|| {
+            if !self.ready_sessions().is_empty() {
+                return None;
+            }
+            self.sessions.iter().flatten().find_map(|choice| choice.unavailable)
+        })
     }
 
     fn check_agents(&self) {
@@ -771,7 +785,9 @@ impl State {
             return;
         }
         let Some(target) = self.target() else {
-            self.sent = Some(Err(if self.ready_sessions().is_empty() {
+            self.sent = Some(Err(if let Some(reason) = self.agent_unavailable() {
+                reason.into()
+            } else if self.ready_sessions().is_empty() {
                 agents::claude::explain_unreachable(&[])
             } else {
                 "Choose an agent session first.".into()
@@ -1087,6 +1103,7 @@ fn claude_session(pid: u32, title: &str, cwd: &str) -> SessionChoice {
         unavailable: None,
         channel: true,
         rex: None,
+        herdr: None,
     }
 }
 
@@ -1119,6 +1136,7 @@ fn agents_on_host_fixture(state: &mut State) {
             session_id: "session:1".into(),
             block_id: block.into(),
         }),
+        herdr: None,
     };
     state.sessions = Some(vec![typed(Agent::OpenCode, 302692, "block:1"), typed(Agent::Antigravity, 380041, "block:2")]);
     state.chosen = None;
@@ -2332,6 +2350,23 @@ mod tests {
         only.unavailable = Some("no channel");
         state.sessions = Some(vec![only]);
         assert!(state.target().is_none());
+    }
+
+    #[test]
+    fn a_blocked_herdr_selection_does_not_send_to_the_only_other_agent() {
+        let mut state = State::new(String::new());
+        composer_fixture(&mut state);
+        let selected = &mut state.sessions.as_mut().unwrap()[0];
+        selected.channel = false;
+        selected.herdr = Some(agents::herdr::Target::Core {
+            socket: "/path/core.sock".into(), address: "t1".into(), created_ms: 1,
+        });
+        assert_eq!(state.target().unwrap().route(), "Herdr");
+        state.sessions.as_mut().unwrap()[0].unavailable = Some("Waiting for approval in Herdr.");
+        assert!(state.target().is_none());
+        state.send();
+        assert!(!state.sending);
+        assert_eq!(state.sent, Some(Err("Waiting for approval in Herdr.".into())));
     }
 
     #[test]

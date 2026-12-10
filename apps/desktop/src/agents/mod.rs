@@ -1,11 +1,11 @@
 //! The coding agents running in the open repository.
 //!
 //! On this Mac, sessions are found in its process table, sockets and CLIs, and in its
-//! Rex panes. On an SSH host, only in Rex panes there: Rex on this Mac asks Rex on the
-//! host, so the host needs Rex running and has to be one of `rex hosts`.
+//! Rex and Herdr terminals. Remote discovery uses hosts connected through Rex or herdr-core.
 
 pub mod claude;
 pub mod codex;
+pub mod herdr;
 pub mod rex;
 pub mod summary;
 
@@ -25,9 +25,9 @@ use crate::review::Place;
 pub enum Agent {
     Claude,
     Codex,
-    /// Found only in a Rex pane, and reached only by typing into it.
+    /// Reached through a supported terminal.
     OpenCode,
-    /// Google's `agy`; like OpenCode, found and reached only in a Rex pane.
+    /// Google's `agy`, reached through a supported terminal.
     Antigravity,
 }
 
@@ -43,9 +43,8 @@ impl Agent {
         }
     }
 
-    /// Why a message can't go to this agent other than typed into its Rex pane.
-    fn only_in_rex(self) -> String {
-        format!("{} takes messages only typed into its Rex pane.", self.name())
+    fn terminal_required(self) -> String {
+        format!("{} takes messages through a supported terminal such as Rex or Herdr.", self.name())
     }
 }
 
@@ -243,6 +242,8 @@ pub struct SessionChoice {
     pub channel: bool,
     /// The Rex pane it runs in, where a message can be typed instead.
     pub rex: Option<rex::Pane>,
+    /// The Herdr terminal it runs in, where a message can be submitted instead.
+    pub herdr: Option<herdr::Target>,
 }
 
 impl SessionChoice {
@@ -252,6 +253,8 @@ impl SessionChoice {
             "channel"
         } else if self.rex.is_some() {
             "Rex"
+        } else if self.herdr.is_some() {
+            "Herdr"
         } else {
             "none"
         }
@@ -291,9 +294,36 @@ pub async fn session_choices(folders: &[Place]) -> Vec<SessionChoice> {
         }
         found
     };
-    let (mut choices, remote) = tokio::join!(local, remote);
+    let (mut choices, remote, herdr) = tokio::join!(local, remote, herdr::discover(folders));
     choices.extend(remote);
+    for choice in herdr {
+        merge_herdr(&mut choices, choice);
+    }
+    if folders.is_empty() {
+        choices.retain(|choice| choice.unavailable.is_none());
+    }
     choices
+}
+
+fn merge_herdr(choices: &mut Vec<SessionChoice>, choice: SessionChoice) {
+    if let Some(existing) = choices.iter_mut().find(|existing| Pick::of(existing).is(&choice)) {
+        // Two detectors can find the same process. Keep existing channel/Rex delivery
+        // and prefer a ready Herdr route if more than one endpoint reports the process.
+        if existing.herdr.is_none() || (existing.unavailable.is_some() && choice.unavailable.is_none()) {
+            existing.herdr = choice.herdr;
+            if !existing.channel && existing.rex.is_none() {
+                existing.unavailable = choice.unavailable;
+                // Channel discovery may report the directory the agent started in,
+                // rather than where Herdr verified the foreground process is now.
+                existing.tie.cwd = choice.tie.cwd;
+                if existing.tie.title.is_none() {
+                    existing.tie.title = choice.tie.title;
+                }
+            }
+        }
+    } else {
+        choices.push(choice);
+    }
 }
 
 /// The agents in Rex panes on `host` working in `roots`, which are paths there. Rex not
@@ -309,6 +339,7 @@ fn typed(pane: &rex::Session, host: Option<&str>) -> SessionChoice {
         unavailable: None,
         channel: false,
         rex: Some(pane.pane()),
+        herdr: None,
         tie: Tie {
             agent: pane.agent.into(),
             pid: pane.pid,
@@ -336,16 +367,11 @@ async fn local_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
         ties.extend(
             sessions
                 .into_iter()
-                .filter(|s| {
-                    if folders.is_empty() {
-                        matches!(s.reach, claude::Reach::Ready { .. }) || in_rex(s.pid).is_some()
-                    } else {
-                        in_folders(&s.cwd, folders)
-                    }
-                })
+                .filter(|s| in_folders(&s.cwd, folders))
                 .map(|s| SessionChoice {
                     channel: matches!(s.reach, claude::Reach::Ready { .. }),
                     rex: in_rex(s.pid),
+                    herdr: None,
                     unavailable: match s.reach {
                         _ if in_rex(s.pid).is_some() => None,
                         claude::Reach::Ready { .. } => None,
@@ -380,6 +406,7 @@ async fn local_choices(folders: &[PathBuf]) -> Vec<SessionChoice> {
                     unavailable: None,
                     channel: true,
                     rex: None,
+                    herdr: None,
                     tie: Tie {
                         agent: Agent::Codex,
                         pid: s.pid,
@@ -459,18 +486,21 @@ pub async fn deliver_to(tie: &Tie, message: &str) -> Result<String, String> {
             }
             codex::send(&mine, message).await?;
         }
-        Agent::OpenCode | Agent::Antigravity => return Err(tie.agent.only_in_rex()),
+        Agent::OpenCode | Agent::Antigravity => return Err(tie.agent.terminal_required()),
     }
     Ok(format!("{} · {}", tie.agent.name(), tie.folder()))
 }
 
-/// Sends `message` to the chosen session: over its channel when that is up, since the
-/// channel says whether it arrived, and otherwise typed into its Rex pane.
+/// Prefer the channel's acknowledgement; otherwise submit through the owning terminal.
 pub async fn deliver_choice(choice: &SessionChoice, message: &str) -> Result<String, String> {
     if choice.channel {
         return deliver_to(&choice.tie, message).await;
     }
     let Some(pane) = &choice.rex else {
+        if let Some(target) = &choice.herdr {
+            herdr::send(target, &choice.tie, message).await?;
+            return Ok(format!("{} · {} (submitted via Herdr)", choice.tie.agent.name(), choice.tie.folder()));
+        }
         return Err(choice
             .unavailable
             .unwrap_or("This session can't take messages.")
@@ -513,13 +543,41 @@ pub async fn deliver(agent: Agent, root: &Path, message: &str) -> Result<String,
             }
             codex::Detection::NotInstalled => Err("Codex is not installed.".into()),
         },
-        Agent::OpenCode | Agent::Antigravity => Err(agent.only_in_rex()),
+        Agent::OpenCode | Agent::Antigravity => Err(agent.terminal_required()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn herdr_adds_delivery_without_duplicating_an_existing_process() {
+        let tie = Tie { agent: Agent::Claude, pid: 22, cwd: "/work/repo".into(), title: None, host: None };
+        let route = || SessionChoice {
+            tie: tie.clone(), unavailable: None, channel: false, rex: None,
+            herdr: Some(herdr::Target::Core { socket: "/path/core.sock".into(), address: "t1".into(), created_ms: 1 }),
+        };
+        let mut choices = vec![SessionChoice {
+            tie: tie.clone(), unavailable: Some("no channel"), channel: false, rex: None, herdr: None,
+        }];
+        merge_herdr(&mut choices, route());
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].unavailable, None);
+        assert_eq!(choices[0].route(), "Herdr");
+
+        choices[0].channel = true;
+        let mut blocked = route();
+        blocked.unavailable = Some("blocked");
+        merge_herdr(&mut choices, blocked);
+        assert_eq!(choices[0].route(), "channel");
+        assert_eq!(choices[0].unavailable, None);
+
+        let mut remote = route();
+        remote.tie.host = Some("box".into());
+        merge_herdr(&mut choices, remote);
+        assert_eq!(choices.len(), 2, "remote PIDs are separate from local PIDs");
+    }
 
     fn reference(removed: bool) -> LineReference {
         LineReference {
