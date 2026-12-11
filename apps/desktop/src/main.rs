@@ -129,6 +129,7 @@ struct State {
     skip_error: Option<String>,
     /// Whether the files that need no review are marked in the tree like the rest.
     show_skipped: bool,
+    show_staged: bool,
     /// The Groq API key field on the settings page.
     groq_key: TextEdit,
     /// An unchanged file the main review shows whole, instead of a changed row.
@@ -154,12 +155,10 @@ struct State {
     sent: Option<Result<String, String>>,
     /// A send went through: the window clears the text selection on its next poll.
     clear_selection: bool,
-    /// The file row being accepted (or un-accepted), and the git call doing it.
+    /// The file row being staged or unstaged, and the Git call doing it.
     accepting: Option<String>,
-    accepts: Latest<Result<(), String>>,
-    /// The file whose panes close once its accept goes through.
-    close_on_accept: Option<String>,
-    /// Commit: the dialog when no agent takes it, the attempt in flight, and its outcome.
+    accepts: Latest<accept::Done>,
+    /// Commit scope and message, the attempt in flight, and its outcome.
     commit_dialog: Option<commit::Dialog>,
     committing: bool,
     commit_jobs: Latest<commit::Done>,
@@ -365,6 +364,7 @@ impl State {
             skip_check: Latest::default(),
             skip_error: None,
             show_skipped: false,
+            show_staged: false,
             groq_key: TextEdit::new(""),
             viewing: None,
             composing: false,
@@ -382,7 +382,6 @@ impl State {
             palette: None,
             accepting: None,
             accepts: Latest::default(),
-            close_on_accept: None,
             commit_dialog: None,
             committing: false,
             commit_jobs: Latest::default(),
@@ -490,18 +489,28 @@ impl State {
         Some((self.active_project.clone()?, self.place()?))
     }
 
-    /// Marks the open folder's changed files that its saved verdicts skip; true when that
-    /// changed which. Without a key, none.
+    /// Marks only the exact unstaged changes the user chose to ignore.
     fn refresh_skips(&mut self) -> bool {
-        let skips = match (&self.settings.groq_api_key, self.open_folder_of_project(), &self.repo) {
-            (Some(_), Some((project, place)), Some(repo)) => match self.verdicts.folder(&project, &place) {
-                Some(verdicts) => skip::skips(verdicts, repo.files.iter().map(|file| file.path.as_str())),
-                None => skip::Skips::new(),
-            },
-            _ => skip::Skips::new(),
-        };
-        let changed = skips != self.skips;
+        let skips = self.open_folder_of_project().and_then(|(project, place)| {
+            Some(skip::skips(self.verdicts.folder(&project, &place)?, &self.repo.as_ref()?.files))
+        }).unwrap_or_default();
+        let mut changed = skips != self.skips;
         self.skips = skips;
+        let folder = self.open_folder_of_project();
+        if let Some(confirm) = &mut self.confirm_skips {
+            let before = confirm.files.len();
+            confirm.files.retain(|(path, verdict)| {
+                folder.as_ref() == Some(&(confirm.project.clone(), confirm.place.clone()))
+                    && self.repo.as_ref().is_some_and(|repo| {
+                        repo.files.iter().any(|file| file.path == *path && verdict.matches(file))
+                    })
+            });
+            confirm.keep.retain(|path| confirm.files.iter().any(|(file, _)| file == path));
+            changed |= confirm.files.len() != before;
+            if confirm.files.is_empty() {
+                self.confirm_skips = None;
+            }
+        }
         changed
     }
 
@@ -512,7 +521,14 @@ impl State {
         let Some((project, place)) = self.open_folder_of_project().filter(|_| !files.is_empty()) else { return };
         // An open one keeps the choices made in it so far.
         let keep = match self.confirm_skips.take() {
-            Some(open) if open.project == project && open.place == place && !open.ignored => open.keep,
+            Some(open) if open.project == project && open.place == place && !open.ignored => {
+                open.keep.into_iter().filter(|path| {
+                    let revision = |items: &[(String, skip::Verdict)]| {
+                        items.iter().find(|(name, _)| name == path).and_then(|(_, verdict)| verdict.revision.clone())
+                    };
+                    revision(&open.files) == revision(&files)
+                }).collect()
+            }
             _ => Default::default(),
         };
         self.confirm_skips = Some(skip::Confirm { project, place, files, keep, ignored: false });
@@ -528,11 +544,11 @@ impl State {
     /// The open folder's changed files `pick` chooses by their verdicts.
     fn verdict_files(
         &self,
-        pick: fn(&skip::Verdicts, Vec<&str>) -> Vec<(String, skip::Verdict)>,
+        pick: fn(&skip::Verdicts, &[FileChange]) -> Vec<(String, skip::Verdict)>,
     ) -> Vec<(String, skip::Verdict)> {
         let (Some((project, place)), Some(repo)) = (self.open_folder_of_project(), &self.repo) else { return Vec::new() };
         let Some(verdicts) = self.verdicts.folder(&project, &place) else { return Vec::new() };
-        pick(verdicts, repo.files.iter().map(|file| file.path.as_str()).collect())
+        pick(verdicts, &repo.files)
     }
 
     /// How many changed files wait for the user to confirm leaving them out.
@@ -553,20 +569,65 @@ impl State {
     /// rest are left out from now on. Saved at once.
     fn accept_skips(&mut self) {
         let Some(confirm) = self.confirm_skips.take() else { return };
-        if let Some(verdicts) = self.verdicts.folder_mut(&confirm.project, &confirm.place) {
-            for (path, _) in &confirm.files {
-                if let Some(verdict) = verdicts.get_mut(path) {
+        if self.open_folder_of_project().as_ref() != Some(&(confirm.project.clone(), confirm.place.clone())) {
+            return;
+        }
+        if let Some(repo) = &self.repo
+            && let Some(verdicts) = self.verdicts.folder_mut(&confirm.project, &confirm.place)
+        {
+            for (path, proposed) in &confirm.files {
+                if let Some(verdict) = verdicts.get_mut(path)
+                    && verdict.revision == proposed.revision
+                    && repo.files.iter().any(|file| file.path == *path && verdict.matches(file))
+                {
                     verdict.confirm(confirm.keep.contains(path));
                 }
             }
         }
+        self.save_verdicts();
+        if self.refresh_skips() {
+            self.rebuild_tree();
+        }
+    }
+
+    fn ignore_change(&mut self, path: &str, revision: &str) {
+        let Some((project, place)) = self.open_folder_of_project() else { return };
+        if !self.repo.as_ref().is_some_and(|repo| repo.files.iter().any(|file| {
+            file.path == path && skip::review_revision(file) == Some(revision)
+        })) {
+            return;
+        }
+        let mut verdict = skip::Verdict::new(0, "Ignored by you").at_revision(Some(revision.into()));
+        verdict.confirm(false);
+        self.verdicts.add(&project, &place, [(path.into(), verdict)].into_iter().collect());
+        self.save_verdicts();
+        self.refresh_skips();
+        self.rebuild_tree();
+    }
+
+    fn save_verdicts(&mut self) {
         if let Some(path) = &self.verdicts_path
             && let Err(error) = self.verdicts.save(path)
         {
             self.error = Some(format!("Couldn't keep the review verdicts: {error}"));
         }
-        if self.refresh_skips() {
-            self.rebuild_tree();
+    }
+
+    /// Once a change is gone or replaced, its verdict must not come back with matching bytes.
+    fn discard_old_verdicts(&mut self) {
+        let Some((project, place)) = self.open_folder_of_project() else { return };
+        let (Some(repo), Some(verdicts)) = (&self.repo, self.verdicts.folder_mut(&project, &place)) else {
+            return;
+        };
+        let current: std::collections::HashMap<_, _> = repo.files.iter()
+            .filter_map(|file| Some((file.path.as_str(), skip::review_revision(file)?)))
+            .collect();
+        let before = verdicts.len();
+        verdicts.retain(|path, verdict| {
+            current.get(path.as_str()).is_some_and(|revision| verdict.revision.as_deref() == Some(*revision))
+        });
+        if verdicts.len() != before {
+            self.save_verdicts();
         }
     }
 
@@ -609,15 +670,18 @@ impl State {
     fn poll_skips(&mut self) -> bool {
         let Some((project, place, result)) = self.skip_check.take() else { return false };
         self.skip_asking = false;
+        if self.open_folder_of_project().as_ref() != Some(&(project.clone(), place.clone())) {
+            self.ask_skips();
+            return true;
+        }
         match result {
-            Ok(verdicts) => {
+            Ok(mut verdicts) => {
+                verdicts.retain(|path, verdict| self.repo.as_ref().is_some_and(|repo| {
+                    repo.files.iter().any(|file| file.path == *path && verdict.matches(file))
+                }));
                 let more = verdicts.values().any(skip::Verdict::awaiting);
                 self.verdicts.add(&project, &place, verdicts);
-                if let Some(path) = &self.verdicts_path
-                    && let Err(error) = self.verdicts.save(path)
-                {
-                    eprintln!("Couldn't keep the review verdicts: {error}");
-                }
+                self.save_verdicts();
                 self.skip_error = None;
                 if more {
                     let was_open = self.confirm_skips.is_some();
@@ -651,12 +715,18 @@ impl State {
 
     /// Lists every file in the sidebar, or only the changed files that need review.
     fn set_show_all_files(&mut self, all: bool) {
+        self.show_staged = false;
         self.settings.show_all_files = all;
         if let Some(path) = &self.settings_path
             && let Err(error) = self.settings.save(path)
         {
             self.error = Some(format!("Couldn't save settings: {error}"));
         }
+        self.rebuild_tree();
+    }
+
+    fn show_staged_files(&mut self) {
+        self.show_staged = true;
         self.rebuild_tree();
     }
 
@@ -871,6 +941,8 @@ impl State {
         };
         let still_there = shown.as_ref().is_some_and(|(_, path)| there(path));
         self.repo = Some(repo);
+        self.discard_old_verdicts();
+        self.refresh_skips();
         self.reload_panes();
         match (kept, shown) {
             // Still changed (or changed now): its diff, without blanking what's up.
@@ -978,7 +1050,10 @@ impl State {
                     self.watch(&place);
                     self.host = place.host.clone();
                     self.repo = Some(repo);
+                    self.discard_old_verdicts();
+                    self.refresh_skips();
                     if !same_folder {
+                        self.show_staged = false;
                         self.all_files.clear();
                         self.tree = files::Files::new();
                     }
@@ -1080,6 +1155,7 @@ fn fixture(state: &mut State) {
         additions,
         deletions,
         binary: false,
+        revision: (!staged).then(|| format!("{path}:current")),
         error: None,
     };
     state.path = TextEdit::new("~/Code/review-workbench");
@@ -1236,7 +1312,7 @@ fn vesper_fixture(state: &mut State) {
 fn commit_fixture(state: &mut State) {
     fixture(state);
     state.sessions = Some(Vec::new());
-    state.open_commit_dialog(None);
+    state.open_commit_dialog(commit::Mode::Staged);
     state.commit_dialog.as_mut().unwrap().message = TextEdit::new("Raise the review threshold for config changes");
 }
 
@@ -1402,8 +1478,8 @@ fn main() {
                 let place = state.place().unwrap();
                 let project = state.active_project.clone().unwrap();
                 state.verdicts.add(&project, &place, skip::Verdicts::from([
-                    ("tests/review_rules.rs".to_owned(), skip::Verdict::new(10, "Generated test fixture")),
-                    ("src/review/mod.rs".to_owned(), skip::Verdict::new(30, "Module re-exports only")),
+                    ("src/review/rules.rs".to_owned(), skip::Verdict::new(10, "Generated test fixture").at_revision(Some("src/review/rules.rs:current".into()))),
+                    ("src/review/mod.rs".to_owned(), skip::Verdict::new(30, "Module re-exports only").at_revision(Some("src/review/mod.rs:current".into()))),
                 ]));
                 state.offer_confirmation();
                 state.toggle_keep("src/review/mod.rs");
@@ -1614,7 +1690,6 @@ mod tests {
         assert!(rt.find("diff/src/review/rules.rs/true").is_some());
     }
 
-    /// With no agent session, Commit asks for a message and commits everything itself.
     #[test]
     fn new_project_takes_a_title_and_several_folders_and_opens_them() {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
@@ -1730,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_without_an_agent_asks_for_the_message_and_commits_everything() {
+    fn commit_defaults_to_the_index_and_asks_for_a_message() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
@@ -1743,18 +1818,22 @@ mod tests {
         git(&["add", "a.txt"]);
         git(&["commit", "-qm", "first"]);
         std::fs::write(root.join("a.txt"), "changed").unwrap();
+        git(&["add", "a.txt"]);
+        std::fs::write(root.join("untracked.txt"), "not staged").unwrap();
 
         let mut state = State::new(String::new());
         fixture(&mut state);
-        state.repo.as_mut().unwrap().repo_path = root.to_string_lossy().into_owned();
-        state.sessions = Some(Vec::new());
+        let place = Place::local(root.to_string_lossy().into_owned());
+        state.repo = Some(review::load_repo(&place).unwrap());
+        state.sessions = Some(vec![claude_session(4242, "reviewer", &place.root)]);
         let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
         let (x, y) = rt.find("commit").expect("commit button");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("commit-dialog").is_some(), "no agent, so the dialog asks");
+        assert!(rt.find("commit-dialog").is_some(), "an agent cannot bypass the staged scope");
+        assert!(rt.state.commit_dialog.as_ref().unwrap().mode == commit::Mode::Staged);
 
         let (x, y) = rt.find("commit-confirm").expect("commit in the dialog");
         rt.pointer_down(x, y);
@@ -1776,11 +1855,10 @@ mod tests {
             Some((Ok(commit::Outcome::Committed { subject, .. }), _)) if subject == "Change a"
         ));
         let status = std::process::Command::new("git").arg("-C").arg(root).args(["status", "--porcelain"]).output().unwrap();
-        assert!(status.stdout.is_empty());
+        assert_eq!(status.stdout, b"?? untracked.txt\n");
     }
 
-    /// Accept in the title bar stages the file and the review stays on it; pressing it again
-    /// takes it back out.
+    /// Accept stages the file and the review stays on it, where it can be unstaged.
     #[test]
     fn accept_stages_the_file_and_the_review_follows_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1815,11 +1893,101 @@ mod tests {
         rt.update(|_, _| {});
         rt.frame(2.0 / 60.0);
 
-        let (x, y) = rt.find("accept/staged:a.txt").expect("now it reads Accepted");
+        let (x, y) = rt.find("accept/staged:a.txt").expect("the staged row can be unstaged");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(3.0 / 60.0);
         assert!(poll_until(&mut rt.state, |s| s.repo.as_ref().unwrap().files.iter().all(|f| !f.staged)));
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "changed\n");
+    }
+
+    #[test]
+    fn a_deleted_file_is_reviewable_then_staged_and_its_recreation_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+            assert!(result.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&result.stderr));
+            String::from_utf8(result.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        let name = "[clip].txt";
+        std::fs::write(root.join(name), "original\n").unwrap();
+        std::fs::write(root.join("c.txt"), "untouched\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "first"]);
+        std::fs::write(root.join(name), "one edit\n").unwrap();
+        std::fs::write(root.join("c.txt"), "must stay unstaged\n").unwrap();
+        let place = Place::local(root.to_string_lossy().into_owned());
+        let mut state = State::new(String::new());
+        state.active_project = Some("review-test".into());
+        state.repo = Some(review::load_repo(&place).unwrap());
+        let first = state.repo.as_ref().unwrap().files.iter().find(|f| f.path == name).unwrap();
+        let revision = first.revision.clone().unwrap();
+        state.ignore_change(name, &revision);
+        assert!(!state.tree.contains(name));
+        assert!(git(&["diff", "--cached", "--name-only"]).is_empty(), "Ignore doesn't stage anything");
+
+        // Identical line counts are not a reason to reuse the old ignore.
+        std::fs::write(root.join(name), "two edit\n").unwrap();
+        state.apply_reload(review::load_repo(&place).unwrap());
+        assert!(state.tree.contains(name));
+        let second = state.repo.as_ref().unwrap().files.iter().find(|f| f.path == name).unwrap();
+        assert_ne!(second.revision.as_deref(), Some(revision.as_str()));
+        state.ignore_change(name, &second.revision.clone().unwrap());
+
+        std::fs::remove_file(root.join(name)).unwrap();
+        state.apply_reload(review::load_repo(&place).unwrap());
+        assert!(state.tree.contains(name));
+        std::fs::write(root.join(name), "two edit\n").unwrap();
+        state.apply_reload(review::load_repo(&place).unwrap());
+        assert!(state.tree.contains(name), "recreating the ignored contents doesn't restore the ignore");
+        std::fs::remove_file(root.join(name)).unwrap();
+        state.apply_reload(review::load_repo(&place).unwrap());
+        let deletion = &state.repo.as_ref().unwrap().files[state.changed_index(name).unwrap()];
+        assert_eq!(deletion.status, ChangeStatus::Deleted);
+        let id = deletion.id.clone();
+        state.toggle_accept(&id);
+        assert!(poll_until(&mut state, |s| s.accepting.is_none() && !s.tree.contains(name)));
+        assert_eq!(git(&["diff", "--cached", "--name-status"]), "D\t[clip].txt\n");
+        assert_eq!(git(&["diff", "--name-only"]), "c.txt\n");
+
+        state.show_staged_files();
+        assert!(state.tree.contains(name));
+        assert!(state.repo.as_ref().unwrap().files[state.changed_index(name).unwrap()].staged);
+        std::fs::write(root.join(name), "recreated\n").unwrap();
+        state.apply_reload(review::load_repo(&place).unwrap());
+        state.set_show_all_files(false);
+        assert!(state.tree.contains(name));
+        let pending = &state.repo.as_ref().unwrap().files[state.changed_index(name).unwrap()];
+        assert_eq!(pending.status, ChangeStatus::Untracked);
+        assert!(!pending.staged);
+        assert_eq!(git(&["diff", "--cached", "--name-status"]), "D\t[clip].txt\n");
+    }
+
+    #[test]
+    fn a_groq_result_or_confirmation_for_an_old_revision_cannot_hide_new_edits() {
+        let mut state = State::new(String::new());
+        fixture(&mut state);
+        let path = "src/review/rules.rs";
+        let place = state.place().unwrap();
+        let project = state.active_project.clone().unwrap();
+        let old = skip::Verdict::new(5, "Old version").at_revision(Some(format!("{path}:current")));
+        state.verdicts.add(&project, &place, [(path.into(), old.clone())].into_iter().collect());
+        state.offer_confirmation();
+        assert!(state.confirm_skips.is_some());
+        let file = state.repo.as_mut().unwrap().files.iter_mut().find(|f| f.path == path).unwrap();
+        file.revision = Some("new-revision".into());
+        state.accept_skips();
+        assert!(!state.skips.contains_key(path), "the open dialog cannot hide a newer revision");
+
+        state.skip_asking = true;
+        state.skip_check.request((), move |_| (project, place, Ok([(path.into(), old)].into_iter().collect())));
+        assert!(poll_until(&mut state, |s| !s.skip_asking));
+        assert!(state.confirm_skips.is_none(), "a late response cannot suggest ignoring a newer revision");
+        assert!(state.tree.contains(path));
     }
 
     /// Dragging across code adds exactly what was selected as a chip, beside any clicked line.
@@ -2262,13 +2430,16 @@ mod tests {
     fn files_are_left_out_only_once_the_user_accepts_the_list() {
         let mut state = State::new(String::new());
         fixture(&mut state);
-        state.settings.groq_api_key = Some("gsk_test".into());
+        let tests = state.repo.as_mut().unwrap().files.iter_mut()
+            .find(|file| file.path == "tests/review_rules.rs").unwrap();
+        tests.staged = false;
+        tests.revision = Some("tests/review_rules.rs:current".into());
         let place = state.place().unwrap();
         let project = state.active_project.clone().unwrap();
         let answer = skip::Verdicts::from([
-            ("tests/review_rules.rs".to_owned(), skip::Verdict::new(10, "snapshot")),
-            ("src/review/mod.rs".to_owned(), skip::Verdict::new(25, "re-exports")),
-            ("src/review/rules.rs".to_owned(), skip::Verdict::new(90, "the rules")),
+            ("tests/review_rules.rs".to_owned(), skip::Verdict::new(10, "snapshot").at_revision(Some("tests/review_rules.rs:current".into()))),
+            ("src/review/mod.rs".to_owned(), skip::Verdict::new(25, "re-exports").at_revision(Some("src/review/mod.rs:current".into()))),
+            ("src/review/rules.rs".to_owned(), skip::Verdict::new(90, "the rules").at_revision(Some("src/review/rules.rs:current".into()))),
         ]);
         state.skip_asking = true;
         state.skip_check.request((), move |_| (project, place, Ok(answer)));
@@ -2363,6 +2534,10 @@ mod tests {
         use crate::files::{Entry, entry};
         let mut state = State::new(String::new());
         fixture(&mut state);
+        let tests = state.repo.as_mut().unwrap().files.iter_mut()
+            .find(|file| file.path == "tests/review_rules.rs").unwrap();
+        tests.staged = false;
+        tests.revision = Some("tests/review_rules.rs:current".into());
         state.settings.show_all_files = true;
         state.rebuild_tree();
         let mark = |s: &State, path: &str| s.tree.get(path).and_then(|node| entry(node).cloned());
@@ -2383,19 +2558,18 @@ mod tests {
 
         // Saved verdicts mark the files they skip, for their own project and folder only.
         state.skips.clear();
-        state.settings.groq_api_key = Some("gsk_test".into());
         let place = state.place().unwrap();
         let project = state.active_project.clone().unwrap();
         state.verdicts.add(
             &project,
             &place,
             skip::Verdicts::from([
-                ("tests/review_rules.rs".to_owned(), skip::Verdict { confirmed: true, ..skip::Verdict::new(10, "snapshot") }),
-                ("src/review/mod.rs".to_owned(), skip::Verdict::new(skip::IGNORE_AT_OR_BELOW + 1, "re-exports")),
+                ("tests/review_rules.rs".to_owned(), skip::Verdict { confirmed: true, ..skip::Verdict::new(10, "snapshot").at_revision(Some("tests/review_rules.rs:current".into())) }),
+                ("src/review/mod.rs".to_owned(), skip::Verdict::new(skip::IGNORE_AT_OR_BELOW + 1, "re-exports").at_revision(Some("src/review/mod.rs:current".into()))),
             ]),
         );
         assert!(state.refresh_skips());
-        assert_eq!(state.skips, skip::Skips::from([("tests/review_rules.rs".to_owned(), "snapshot (score 10)".to_owned())]));
+        assert_eq!(state.skips, skip::Skips::from([("tests/review_rules.rs".to_owned(), "snapshot".to_owned())]));
         state.active_project = Some("another".into());
         state.refresh_skips();
         assert!(state.skips.is_empty(), "another project's verdicts don't count here");

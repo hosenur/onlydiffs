@@ -372,7 +372,7 @@ fn new_project_dialog(dialog: &crate::new_project::NewProject, p: Palette) -> El
 
 /// New Remote Host: the address to save, as an alias or the ssh command used to reach it.
 /// The files the model would leave out of the review, for the user to confirm: each can be
-/// kept for review, and Accept confirms the list.
+/// kept for review, and Ignore confirms the list without staging anything.
 fn confirm_skips_dialog(confirm: &crate::skip::Confirm, p: Palette) -> El {
     let count = confirm.files.len();
     let kept = confirm.keep.len();
@@ -430,7 +430,7 @@ fn confirm_skips_dialog(confirm: &crate::skip::Confirm, p: Palette) -> El {
     } else {
         (
             format!("{count} {files} likely {} no review", if count == 1 { "needs" } else { "need" }),
-            "The model scored these low. Accepted, they're left out of the sidebar's changes; keep any you want to read with Don't ignore.",
+            "Ignore hides these changes from review without staging them. They return if edited again.",
             if kept == 0 { format!("Ignore {count}") } else { format!("Ignore {}, review {kept}", count - kept) },
         )
     };
@@ -894,13 +894,22 @@ fn screen(s: &State, cx: &mut Cx<State>, p: Palette) -> El {
                         .child(el().w_full().h(1.0).fill(p.border))
                 }),
         )
-        .children(skipped_row(s, p))
-        .child(if !s.settings.show_all_files && s.tree.is_empty() {
-            let title = if repo.files.is_empty() { "No changed files" } else { "No files left to review" };
-            let detail = if repo.files.is_empty() {
+        .child(review_tabs(s, repo.files.iter().filter(|file| file.staged).count(), p))
+        .children((!s.show_staged).then(|| skipped_row(s, p)).flatten())
+        .child(if s.tree.is_empty() && (!s.settings.show_all_files || s.show_staged) {
+            let title = if s.show_staged {
+                "Nothing staged"
+            } else if repo.files.is_empty() {
+                "No changed files"
+            } else {
+                "No files left to review"
+            };
+            let detail = if s.show_staged {
+                "Accept a change to stage it here."
+            } else if repo.files.is_empty() {
                 "The working tree is clean."
             } else {
-                "This view hides ignored and staged files."
+                "Ignored and staged changes are out of the review queue."
             };
             col()
                 .key("file-tree-empty")
@@ -910,9 +919,12 @@ fn screen(s: &State, cx: &mut Cx<State>, p: Palette) -> El {
                 .gap(6.0)
                 .child(label(title, p.text).wrap())
                 .child(label(detail, p.muted).wrap())
-                .child(button("show-all-files", "Show all files", ButtonStyle::Plain, p, |s| {
-                    s.set_show_all_files(true);
+                .children((!s.show_staged && !s.skips.is_empty()).then(|| {
+                    button("open-ignored-files", "Ignored files…", ButtonStyle::Plain, p, State::open_ignored)
                 }))
+                .children((!s.show_staged).then(|| button("show-all-files", "Show all files", ButtonStyle::Plain, p, |s| {
+                    s.set_show_all_files(true);
+                })))
         } else {
             file_tree(s, p)
         });
@@ -967,6 +979,20 @@ fn screen(s: &State, cx: &mut Cx<State>, p: Palette) -> El {
         )
         .children(error())
         .child(project_tabs(s, p))
+}
+
+fn review_tabs(s: &State, staged: usize, p: Palette) -> El {
+    let tab = |key: &str, title: &str, selected: bool, press: fn(&mut State)| {
+        button(key, title, if selected { ButtonStyle::Selected } else { ButtonStyle::Plain }, p, press)
+            .role("radio")
+            .checked(selected)
+            .px(4.0)
+    };
+    row().key("sidebar-views").role("radiogroup").label("File list").px(5.0).pb(4.0).gap(2.0)
+        .child(tab("review-files", "Needs review", !s.show_staged && !s.settings.show_all_files, |s| s.set_show_all_files(false)))
+        .child(tab("staged-files", "Staged", s.show_staged, State::show_staged_files)
+            .label(format!("Staged ({staged})")).help(format!("{staged} changes staged in Git")))
+        .child(tab("all-files", "All", !s.show_staged && s.settings.show_all_files, |s| s.set_show_all_files(true)))
 }
 
 /// The app name; inside a project it is the way back to all projects.
@@ -2177,17 +2203,12 @@ fn update_status(s: &State, p: Palette) -> Option<El> {
     })
 }
 
-/// Commit: asks the connected agent session to commit everything, or opens the dialog.
+/// Commit only the index unless the user explicitly opts into committing everything.
 fn commit_button(s: &State, p: Palette) -> El {
-    let help = match s.target() {
-        Some(target) => format!("Ask {} to commit all changes with a meaningful message", session_name(target)),
-        None if s.ready_sessions().len() > 1 => "Choose which agent session commits, or write the message yourself".into(),
-        None => "Commit all changes with a message you write".into(),
-    };
     el().key("commit")
         .role("button")
-        .label("Commit")
-        .help(help)
+        .label("Commit staged")
+        .help("Commit only what's staged in Git.")
         .focusable(true)
         .press_on_return()
         .focus_ring(1.0, 1.0, p.accent)
@@ -2197,8 +2218,8 @@ fn commit_button(s: &State, p: Palette) -> El {
         .center()
         .fill(p.accent)
         .hover(p.accent_hover)
-        .child(label(if s.committing { "Committing…" } else { "Commit" }, p.on_accent))
-        .on_press_tx(|s: &mut State, tx| s.commit(tx))
+        .child(label(if s.committing { "Committing…" } else { "Commit staged" }, p.on_accent))
+        .on_press(State::commit)
 }
 
 /// What the last commit did, for a few seconds.
@@ -2206,7 +2227,6 @@ fn commit_note(s: &State, p: Palette) -> Option<El> {
     use crate::commit::Outcome;
     let (outcome, _) = s.commit_note.as_ref()?;
     Some(match outcome {
-        Ok(Outcome::Asked(to)) => label(format!("Asked {to} to commit"), p.added).key("commit-note"),
         Ok(Outcome::Sent(to)) => label(format!("Sent to {to}"), p.added).key("commit-note"),
         Ok(Outcome::Committed { hash, subject }) => {
             label(format!("Committed {hash} · {subject}"), p.added).key("commit-note").max_w(280.0).truncate()
@@ -2215,12 +2235,15 @@ fn commit_note(s: &State, p: Palette) -> Option<El> {
     })
 }
 
-/// The commit message dialog, for when no agent writes it.
 fn commit_dialog(s: &State, dialog: &crate::commit::Dialog, p: Palette) -> El {
-    let explain = dialog
-        .reason
-        .clone()
-        .unwrap_or_else(|| "No agent session is connected, so write the message yourself.".into());
+    let all = dialog.mode == crate::commit::Mode::All;
+    let (title, explain) = if all {
+        ("Commit all changes", "This stages and commits everything Git sees, including changes hidden by OnlyDiffs’ review filter.")
+    } else if s.has_staged_changes() {
+        ("Commit staged", "Only staged changes will be committed. Unstaged edits stay in the working tree.")
+    } else {
+        ("Commit staged", "Nothing is staged. Accept the changes you want to commit first.")
+    };
     let input = text_input(&dialog.message, type_::LABEL)
         .key("commit-message")
         .label("Commit message")
@@ -2238,11 +2261,11 @@ fn commit_dialog(s: &State, dialog: &crate::commit::Dialog, p: Palette) -> El {
         .fill(p.input)
         .on_edit(|s: &mut State| &mut s.commit_dialog.as_mut().expect("the dialog is open").message)
         .on_submit(|s: &mut State, _| s.commit_with_message());
-    let ready = !dialog.message.text.trim().is_empty() && !s.committing;
+    let ready = !dialog.message.text.trim().is_empty() && !s.committing && (all || s.has_staged_changes());
     let commit = el()
         .key("commit-confirm")
         .role("button")
-        .label("Commit all changes")
+        .label(title)
         .focusable(true)
         .press_on_return()
         .focus_ring(1.0, 1.0, p.accent)
@@ -2252,12 +2275,12 @@ fn commit_dialog(s: &State, dialog: &crate::commit::Dialog, p: Palette) -> El {
         .center()
         .fill(if ready { p.accent } else { p.selected })
         .hover(if ready { p.accent_hover } else { p.selected })
-        .child(label(if s.committing { "Committing…" } else { "Commit" }, if ready { p.on_accent } else { p.muted }))
+        .child(label(if s.committing { "Committing…" } else { title }, if ready { p.on_accent } else { p.muted }))
         .on_press(State::commit_with_message);
     let panel = col()
         .key("commit-dialog")
         .role("dialog")
-        .label("Commit all changes")
+        .label(title)
         .w(460.0)
         .px(14.0)
         .py(14.0)
@@ -2266,7 +2289,7 @@ fn commit_dialog(s: &State, dialog: &crate::commit::Dialog, p: Palette) -> El {
         .fill(p.surface)
         .border(1.0, p.border)
         .modal(true, State::close_commit_dialog)
-        .child(text("Commit all changes").font(type_::LABEL).color(p.text))
+        .child(text(title).font(type_::LABEL).color(p.text))
         .child(label(explain, p.muted).wrap())
         .child(input)
         .children(dialog.error.clone().map(|error| label(error, p.removed).key("commit-error").wrap()))
@@ -2275,6 +2298,11 @@ fn commit_dialog(s: &State, dialog: &crate::commit::Dialog, p: Palette) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
+                .child(if all {
+                    button("commit-mode-staged", "Commit staged instead", ButtonStyle::Plain, p, State::commit)
+                } else {
+                    button("commit-mode-all", "Commit all changes…", ButtonStyle::Plain, p, State::commit_all_changes)
+                })
                 .child(el().grow(1.0))
                 .child(button("commit-cancel", "Cancel", ButtonStyle::Plain, p, State::close_commit_dialog))
                 .child(commit),
@@ -2290,15 +2318,14 @@ fn commit_dialog(s: &State, dialog: &crate::commit::Dialog, p: Palette) -> El {
         .child(panel)
 }
 
-/// Accept, at the right of a file's title bar: stages the file. On a staged file it reads
-/// Accepted and takes it back out.
+/// Stage the selected change, or explicitly unstage a row from the index.
 fn accept_button(s: &State, file: &onlydiffs_core::contract::FileChange, p: Palette) -> El {
     let id = file.id.clone();
     let busy = s.accepting.as_deref() == Some(file.id.as_str());
     let (title, help) = if file.staged {
-        ("Accepted", format!("{} is staged. Press to take it back out.", file.path))
+        ("Unstage", format!("Take {} out of staging without discarding it.", file.path))
     } else {
-        ("Accept", format!("Mark {} reviewed and stage it", file.path))
+        ("Accept", format!("Stage the change to {}", file.path))
     };
     let mut button = row()
         .key(format!("accept/{}", file.id))

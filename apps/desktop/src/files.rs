@@ -13,8 +13,7 @@ use crate::State;
 /// What a tree row knows beyond its name.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
-    /// A changed file: its status, whether any of it is staged, and its line counts (staged
-    /// and unstaged together).
+    /// A changed file's status and counts on the side currently shown in the tree.
     Changed {
         status: ChangeStatus,
         staged: bool,
@@ -71,15 +70,9 @@ impl State {
             self.tree = Files::new();
             return;
         };
-        let mut marks = marks(&repo.files);
-        // Listing only what's left to review, a file staged whole is done: it goes.
-        if !self.settings.show_all_files {
-            let unstaged: BTreeSet<&str> =
-                repo.files.iter().filter(|file| !file.staged).map(|file| file.path.as_str()).collect();
-            marks.retain(|path, _| unstaged.contains(path.as_str()));
-        }
-        // A file that needs no review is a plain file in the tree until they're shown.
-        marks.retain(|path, mark| match self.skips.get(path) {
+        let mut marks = marks(repo.files.iter().filter(|file| file.staged == self.show_staged));
+        // Ignore affects only the review queue, never the index.
+        marks.retain(|path, mark| match self.skips.get(path).filter(|_| !self.show_staged) {
             None => true,
             Some(_) if !self.show_skipped => false,
             Some(reason) => {
@@ -91,7 +84,7 @@ impl State {
         });
         // Every file, or only the changed ones still to review (and those that need none,
         // while they're shown).
-        let every = if self.settings.show_all_files { self.all_files.as_slice() } else { &[] };
+        let every = if self.settings.show_all_files && !self.show_staged { self.all_files.as_slice() } else { &[] };
         let paths: BTreeSet<&str> = every.iter().map(String::as_str).chain(marks.keys().map(String::as_str)).collect();
         let open = expanded(&self.tree);
         let first = self.tree.is_empty();
@@ -130,12 +123,12 @@ impl State {
         self.viewing.as_ref().or_else(|| self.selected.and_then(|index| self.repo.as_ref()?.files.get(index)))
     }
 
-    /// The change-list row for `path`: the unstaged one when it has both.
+    /// The change-list row for `path`, preferring the side currently shown in the sidebar.
     pub fn changed_index(&self, path: &str) -> Option<usize> {
         let files = &self.repo.as_ref()?.files;
         files
             .iter()
-            .position(|file| file.path == path && !file.staged)
+            .position(|file| file.path == path && file.staged == self.show_staged)
             .or_else(|| files.iter().position(|file| file.path == path))
     }
 
@@ -163,6 +156,7 @@ impl State {
             additions: 0,
             deletions: 0,
             binary: false,
+            revision: None,
             error: None,
         });
         self.selected = None;
@@ -178,8 +172,7 @@ impl State {
     }
 }
 
-/// Each changed path's mark, its staged and unstaged rows taken together.
-fn marks(files: &[FileChange]) -> BTreeMap<String, Entry> {
+fn marks<'a>(files: impl IntoIterator<Item = &'a FileChange>) -> BTreeMap<String, Entry> {
     let mut marks = BTreeMap::new();
     for file in files {
         let mark = marks.entry(file.path.clone()).or_insert(Entry::Changed {
@@ -232,6 +225,7 @@ mod tests {
             additions,
             deletions: 0,
             binary: false,
+            revision: Some(format!("{path}:{staged}")),
             error: None,
         }
     }

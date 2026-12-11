@@ -37,11 +37,14 @@ pub async fn run_in(cwd: &Path, args: &[&str]) -> Result<String, AppError> {
     // rather than blanking the card.
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 
-    // `git diff --no-index` exits non-zero precisely when it *did* produce a
-    // patch, so a non-empty stdout is always success.
-    if stdout.is_empty() && !output.status.success() {
+    // `git diff --no-index` uses exit 1 to report differences. Other commands,
+    // notably `git commit`, can print to stdout and still fail.
+    let differences = output.status.code() == Some(1)
+        && args.first() == Some(&"diff")
+        && args.contains(&"--no-index");
+    if !output.status.success() && !differences {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
+        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
         return Err(AppError::Git(if detail.is_empty() {
             format!("git {} failed", args.join(" "))
         } else {

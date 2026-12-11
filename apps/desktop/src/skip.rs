@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use onlydiffs_core::contract::{ChangeStatus, RepoDiff};
+use onlydiffs_core::contract::{ChangeStatus, FileChange, RepoDiff};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -52,11 +52,23 @@ pub struct Verdict {
     /// confirmed with a score of 100.
     #[serde(default)]
     pub confirmed: bool,
+    /// Old path-only verdicts have no revision, so they never hide a current change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 impl Verdict {
     pub fn new(score: u8, reason: impl Into<String>) -> Self {
-        Self { score, reason: reason.into(), confirmed: false }
+        Self { score, reason: reason.into(), confirmed: false, revision: None }
+    }
+
+    pub fn at_revision(mut self, revision: Option<String>) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    pub fn matches(&self, file: &FileChange) -> bool {
+        review_revision(file).is_some_and(|revision| self.revision.as_deref() == Some(revision))
     }
 
     /// What the model says: low enough to leave out.
@@ -84,22 +96,30 @@ impl Verdict {
     }
 }
 
-/// The changed files the model would leave out and the user hasn't confirmed, by path.
-/// The changed files the user confirmed leaving out, by path.
-pub fn ignored<'a>(verdicts: &'a Verdicts, changed: impl IntoIterator<Item = &'a str>) -> Vec<(String, Verdict)> {
-    let mut files: Vec<(String, Verdict)> = changed
-        .into_iter()
-        .filter_map(|path| Some((path.to_owned(), verdicts.get(path).filter(|verdict| verdict.ignored())?.clone())))
-        .collect();
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    files.dedup_by(|a, b| a.0 == b.0);
-    files
+pub fn review_revision(file: &FileChange) -> Option<&str> {
+    if file.staged || file.status == ChangeStatus::Deleted {
+        return None;
+    }
+    file.revision.as_deref()
 }
 
-pub fn awaiting<'a>(verdicts: &'a Verdicts, changed: impl IntoIterator<Item = &'a str>) -> Vec<(String, Verdict)> {
+/// The changed files the model would leave out and the user hasn't confirmed, by path.
+/// The changed files the user confirmed leaving out, by path.
+pub fn ignored(verdicts: &Verdicts, changed: &[FileChange]) -> Vec<(String, Verdict)> {
+    verdict_files(verdicts, changed, Verdict::ignored)
+}
+
+pub fn awaiting(verdicts: &Verdicts, changed: &[FileChange]) -> Vec<(String, Verdict)> {
+    verdict_files(verdicts, changed, Verdict::awaiting)
+}
+
+fn verdict_files(verdicts: &Verdicts, changed: &[FileChange], include: fn(&Verdict) -> bool) -> Vec<(String, Verdict)> {
     let mut files: Vec<(String, Verdict)> = changed
-        .into_iter()
-        .filter_map(|path| Some((path.to_owned(), verdicts.get(path).filter(|verdict| verdict.awaiting())?.clone())))
+        .iter()
+        .filter_map(|file| {
+            let verdict = verdicts.get(&file.path).filter(|v| v.matches(file) && include(v))?;
+            Some((file.path.clone(), verdict.clone()))
+        })
         .collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
@@ -126,13 +146,10 @@ pub struct Confirm {
 pub type Skips = HashMap<String, String>;
 
 /// The files of `changed` that `verdicts` ignore, with why and their score.
-pub fn skips<'a>(verdicts: &Verdicts, changed: impl IntoIterator<Item = &'a str>) -> Skips {
-    changed
+pub fn skips(verdicts: &Verdicts, changed: &[FileChange]) -> Skips {
+    ignored(verdicts, changed)
         .into_iter()
-        .filter_map(|path| {
-            let verdict = verdicts.get(path).filter(|verdict| verdict.ignored())?;
-            Some((path.to_owned(), format!("{} (score {})", verdict.reason, verdict.score)))
-        })
+        .map(|(path, verdict)| (path, verdict.reason))
         .collect()
 }
 
@@ -154,25 +171,23 @@ pub struct Changed {
     pub additions: u32,
     pub deletions: u32,
     pub binary: bool,
+    pub revision: Option<String>,
 }
 
 impl Ask {
-    /// The files of `repo` at `place` that `known` has no verdict for. A file changed both
-    /// staged and unstaged is one row, its counts together.
+    /// Score only eligible unstaged changes without a verdict for the current revision.
     pub fn new_files(project: &str, place: &Place, repo: &RepoDiff, all_files: &[String], known: &Verdicts) -> Self {
-        let mut files: BTreeMap<&str, Changed> = BTreeMap::new();
-        for file in repo.files.iter().filter(|file| !known.contains_key(&file.path)) {
-            let row = files.entry(file.path.as_str()).or_insert_with(|| Changed {
+        let files = repo.files.iter()
+            .filter(|file| review_revision(file).is_some() && !known.get(&file.path).is_some_and(|v| v.matches(file)))
+            .map(|file| Changed {
                 path: file.path.clone(),
                 status: status(file.status),
-                additions: 0,
-                deletions: 0,
-                binary: false,
-            });
-            row.additions += file.additions;
-            row.deletions += file.deletions;
-            row.binary |= file.binary;
-        }
+                additions: file.additions,
+                deletions: file.deletions,
+                binary: file.binary,
+                revision: file.revision.clone(),
+            })
+            .collect();
         let mut layout: BTreeMap<&str, usize> = BTreeMap::new();
         for path in all_files {
             *layout.entry(path.split('/').next().unwrap_or(path)).or_default() += 1;
@@ -180,7 +195,7 @@ impl Ask {
         let mut layout: Vec<(String, usize)> = layout.into_iter().map(|(name, count)| (name.to_owned(), count)).collect();
         layout.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         layout.truncate(MAX_FOLDERS);
-        Self { project: project.to_owned(), place: place.clone(), layout, files: files.into_values().collect() }
+        Self { project: project.to_owned(), place: place.clone(), layout, files }
     }
 
     /// `path` in full, on its machine.
@@ -294,14 +309,15 @@ fn parse(ask: &Ask, files: &[Changed], content: &str) -> Result<Verdicts, String
         .into_iter()
         .filter_map(|scored| {
             let file = files.iter().find(|file| ask.full(&file.path) == scored.path || file.path == scored.path)?;
-            let verdict = Verdict::new(scored.score.clamp(0, 100) as u8, scored.reason.trim());
+            let verdict = Verdict::new(scored.score.clamp(0, 100) as u8, scored.reason.trim())
+                .at_revision(file.revision.clone());
             Some((file.path.clone(), verdict))
         })
         .collect();
     for file in files {
         verdicts
             .entry(file.path.clone())
-            .or_insert_with(|| Verdict::new(100, "Not scored; kept for review"));
+            .or_insert_with(|| Verdict::new(100, "Not scored; kept for review").at_revision(file.revision.clone()));
     }
     Ok(verdicts)
 }
@@ -393,7 +409,13 @@ impl Store {
     }
 
     pub fn add(&mut self, project: &str, place: &Place, verdicts: Verdicts) {
-        self.projects.entry(project.to_owned()).or_default().entry(place.display()).or_default().extend(verdicts);
+        let folder = self.projects.entry(project.to_owned()).or_default().entry(place.display()).or_default();
+        for (path, verdict) in verdicts {
+            if !verdict.confirmed && folder.get(&path).is_some_and(|old| old.confirmed && old.revision == verdict.revision) {
+                continue;
+            }
+            folder.insert(path, verdict);
+        }
     }
 }
 
@@ -412,6 +434,7 @@ mod tests {
             additions,
             deletions: 1,
             binary: false,
+            revision: (!staged).then(|| format!("{path}:current")),
             error: None,
         }
     }
@@ -447,7 +470,7 @@ mod tests {
         let message = ask.message(&ask.files);
         assert!(message.starts_with("Project: NitroUI\nRepository: /home/me/Lab/nitroui on rig\n"), "{message}");
         assert!(message.contains("\nsrc 2\n"), "{message}");
-        assert!(message.contains("modified +6 -2 /home/me/Lab/nitroui/src/App.tsx\n"), "{message}");
+        assert!(message.contains("modified +4 -1 /home/me/Lab/nitroui/src/App.tsx\n"), "{message}");
         assert!(message.contains("new +12 -1 /home/me/Lab/nitroui/android/gradlew\n"), "{message}");
         assert_eq!(message.matches("src/App.tsx").count(), 1);
     }
@@ -456,8 +479,8 @@ mod tests {
     #[test]
     fn only_files_without_a_verdict_are_asked_about() {
         let known = Verdicts::from([
-            ("android/gradlew".to_owned(), Verdict::new(5, "wrapper")),
-            ("src/App.tsx".to_owned(), Verdict::new(90, "app code")),
+            ("android/gradlew".to_owned(), Verdict::new(5, "wrapper").at_revision(Some("android/gradlew:current".into()))),
+            ("src/App.tsx".to_owned(), Verdict::new(90, "app code").at_revision(Some("src/App.tsx:current".into()))),
         ]);
         let paths: Vec<_> = ask(&known).files.into_iter().map(|file| file.path).collect();
         assert_eq!(paths, ["ios/NitroUI.xcodeproj/project.pbxproj"]);
@@ -480,7 +503,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verdicts.len(), 3);
-        assert_eq!(verdicts["android/gradlew"], Verdict::new(5, "Gradle wrapper"));
+        assert_eq!(verdicts["android/gradlew"], Verdict::new(5, "Gradle wrapper").at_revision(Some("android/gradlew:current".into())));
         assert!(verdicts["android/gradlew"].below_cutoff() && verdicts["ios/NitroUI.xcodeproj/project.pbxproj"].below_cutoff());
         assert!(verdicts.values().all(|verdict| !verdict.confirmed && !verdict.ignored()), "nothing is ignored unconfirmed");
         assert_eq!(verdicts["src/App.tsx"].score, 100, "left out, kept for review");
@@ -494,12 +517,13 @@ mod tests {
     #[test]
     fn a_low_score_waits_for_the_user_before_it_is_ignored() {
         let mut verdicts = Verdicts::from([
-            ("android/gradlew".to_owned(), Verdict::new(5, "wrapper")),
-            ("ios/project.pbxproj".to_owned(), Verdict::new(30, "Xcode project")),
-            ("src/App.tsx".to_owned(), Verdict::new(90, "app code")),
+            ("android/gradlew".to_owned(), Verdict::new(5, "wrapper").at_revision(Some("android/gradlew:current".into()))),
+            ("ios/project.pbxproj".to_owned(), Verdict::new(30, "Xcode project").at_revision(Some("ios/project.pbxproj:current".into()))),
+            ("src/App.tsx".to_owned(), Verdict::new(90, "app code").at_revision(Some("src/App.tsx:current".into()))),
         ]);
-        let changed = ["src/App.tsx", "ios/project.pbxproj", "android/gradlew", "android/gradlew"];
-        let paths = |verdicts: &Verdicts| awaiting(verdicts, changed).into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+        let changed = ["src/App.tsx", "ios/project.pbxproj", "android/gradlew", "android/gradlew"]
+            .map(|path| change(path, ChangeStatus::Modified, false, 1));
+        let paths = |verdicts: &Verdicts| awaiting(verdicts, &changed).into_iter().map(|(path, _)| path).collect::<Vec<_>>();
         assert_eq!(paths(&verdicts), ["android/gradlew", "ios/project.pbxproj"]);
 
         verdicts.get_mut("android/gradlew").unwrap().confirm(false);
@@ -510,7 +534,7 @@ mod tests {
         assert_eq!(verdicts["ios/project.pbxproj"].score, 100);
 
         let old: Verdict = serde_json::from_str(r#"{"score":3,"reason":"wrapper"}"#).unwrap();
-        assert!(old.awaiting());
+        assert!(!old.matches(&changed[2]), "legacy verdicts cannot hide a change by path");
     }
 
     /// Strict mode needs every property required and no others allowed.

@@ -242,11 +242,18 @@ impl State {
     /// The right-click menu on file row `index`.
     pub fn file_menu(&mut self, index: usize, anchor: rune::PointerPress, tx: &mut Tx) {
         let room = self.panes.len() < MAX_PANES;
-        let menu = PopupMenu::new()
+        let ignore = self.repo.as_ref().and_then(|repo| repo.files.get(index)).and_then(|file| {
+            let revision = crate::skip::review_revision(file)?;
+            (!self.skips.contains_key(&file.path)).then(|| (file.path.clone(), revision.to_owned()))
+        });
+        let mut menu = PopupMenu::new()
             .item(PopupItem::new("open", "Open Diff"))
             .separator()
             .item(PopupItem::new("open-right", "Open Diff to the Right").enabled(room))
             .item(PopupItem::new("open-below", "Open Diff Below").enabled(room));
+        if ignore.is_some() {
+            menu = menu.separator().item(PopupItem::new("ignore-change", "Ignore this change"));
+        }
         tx.popup_menu(menu, anchor, move |s: &mut State, picked, _| match picked {
             Some("open") => {
                 s.focused_pane = MAIN;
@@ -254,6 +261,11 @@ impl State {
             }
             Some("open-right") => s.open_beside(index, Place::Right),
             Some("open-below") => s.open_beside(index, Place::Below),
+            Some("ignore-change") => {
+                if let Some((path, revision)) = &ignore {
+                    s.ignore_change(path, revision);
+                }
+            }
             _ => {}
         });
     }

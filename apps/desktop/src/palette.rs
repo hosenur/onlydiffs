@@ -17,6 +17,7 @@ pub enum Command {
     Settings,
     CheckForUpdates,
     Commit,
+    CommitAll,
     RestartToUpdate,
     AllProjects,
     OpenFile(usize),
@@ -94,15 +95,16 @@ pub fn items(s: &State) -> Vec<Item> {
     if let Some(repo) = s.repo.as_ref().filter(|_| in_review) {
         // The files to review first; those left out after, muted.
         let mut files: Vec<_> = repo.files.iter().enumerate().collect();
-        files.sort_by_key(|(_, file)| s.skips.contains_key(&file.path));
+        files.sort_by_key(|(_, file)| (file.staged, s.skips.contains_key(&file.path)));
         for (index, file) in files {
             let state = match (file.status, file.staged) {
                 (ChangeStatus::Untracked, _) => "untracked",
                 (_, true) => "staged",
                 (_, false) => "unstaged",
             };
-            let mut item = Item::new("Changed files", file.path.clone(), Command::OpenFile(index)).hint(state);
-            if s.skips.contains_key(&file.path) {
+            let section = if file.staged { "Staged files" } else { "Changed files" };
+            let mut item = Item::new(section, file.path.clone(), Command::OpenFile(index)).hint(state);
+            if !file.staged && s.skips.contains_key(&file.path) {
                 item.ignored = true;
                 item = item.also("ignored");
             }
@@ -135,7 +137,8 @@ pub fn items(s: &State) -> Vec<Item> {
             .also("preferences diff layout unified split side by side"),
     );
     if s.repo.as_ref().is_some_and(|repo| !repo.files.is_empty()) && !s.home {
-        items.insert(0, Item::new("Git", "Commit all changes", Command::Commit).also("save message agent"));
+        items.insert(0, Item::new("Git", "Commit all changes…", Command::CommitAll).also("stage everything"));
+        items.insert(0, Item::new("Git", "Commit staged", Command::Commit).also("save message accepted"));
     }
     if let crate::update::Status::Updated { version } = &s.update {
         items.insert(
@@ -208,13 +211,9 @@ impl State {
             .palette_rows()
             .get(index)
             .is_some_and(|item| item.command == Command::RestartToUpdate);
-        let commit = self.palette_rows().get(index).is_some_and(|item| item.command == Command::Commit);
         if restart {
             self.palette = None;
             tx.relaunch();
-        } else if commit {
-            self.palette = None;
-            self.commit(tx);
         } else {
             self.run_palette(index);
         }
@@ -230,8 +229,8 @@ impl State {
             Command::Refresh => self.refresh(),
             Command::Settings => self.open_settings(),
             Command::CheckForUpdates => self.updater.check(true),
-            // Needs the window's Tx; `run_palette_tx` handles it.
-            Command::Commit => {}
+            Command::Commit => self.commit(),
+            Command::CommitAll => self.commit_all_changes(),
             // Needs the window's Tx; `run_palette_tx` handles it.
             Command::RestartToUpdate => {}
             Command::AllProjects => self.projects(),

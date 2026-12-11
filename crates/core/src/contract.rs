@@ -34,6 +34,9 @@ pub struct FileChange {
     pub additions: u32,
     pub deletions: u32,
     pub binary: bool,
+    /// Identifies the exact unstaged change on a regular, readable file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     /// Set when this file's patch couldn't be produced.
     pub error: Option<String>,
 }

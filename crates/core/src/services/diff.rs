@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use futures::stream::{self, StreamExt};
+use sha2::{Digest, Sha256};
 
 use crate::contract::{ChangeStatus, FileChange, FullFileContents, RepoDiff};
 use crate::error::AppError;
@@ -26,6 +27,8 @@ const CONCURRENCY: usize = 8;
 /// one no renderer is going to draw, and the bound is what lets the same read
 /// cross a network without a caller having promised anything about its size.
 const MAX_WORKTREE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Larger files still appear in review; don't reread them to make them ignorable.
+const MAX_REVIEW_REVISION_BYTES: u64 = 2 * 1024 * 1024;
 
 /// How far into a file git looks for a NUL before calling it binary.
 const BINARY_SNIFF_BYTES: usize = 8000;
@@ -38,6 +41,8 @@ struct Side {
     old_path: Option<String>,
     status: ChangeStatus,
     staged: bool,
+    /// Git's mode and blob in the index, plus the mode in the working tree.
+    baseline: Option<String>,
 }
 
 /// What `--numstat` says about one path: added and deleted lines, or binary.
@@ -104,12 +109,12 @@ async fn file_patch(repo: &Repository, side: &Side) -> Result<String, AppError> 
             repo.git(&["diff", "--no-index", "--", "/dev/null", &side.path])
                 .await
         }
-        (_, true, None) => repo.git(&["diff", "--cached", "--", &side.path]).await,
+        (_, true, None) => repo.git(&["--literal-pathspecs", "diff", "--cached", "--", &side.path]).await,
         (_, true, Some(old_path)) => {
-            repo.git(&["diff", "--cached", "-M", "--", old_path, &side.path])
+            repo.git(&["--literal-pathspecs", "diff", "--cached", "-M", "--", old_path, &side.path])
                 .await
         }
-        (_, false, _) => repo.git(&["diff", "--", &side.path]).await,
+        (_, false, _) => repo.git(&["--literal-pathspecs", "diff", "--", &side.path]).await,
     }
 }
 
@@ -127,60 +132,56 @@ fn to_file_change(side: &Side, counts: Counts, error: Option<String>) -> FileCha
         additions: counts.additions,
         deletions: counts.deletions,
         binary: counts.binary,
+        revision: None,
         error,
     }
 }
 
-/// Walks `git status --porcelain -z` into one entry per changed side.
+/// Walks `git status --porcelain=v2 -z` into one entry per changed side.
 fn parse_porcelain(status: &str) -> Vec<Side> {
-    // With -z each record is "XY PATH\0"; renames and copies add the original
-    // path as the next NUL-terminated field.
-    let records: Vec<&str> = status.split('\0').filter(|record| !record.is_empty()).collect();
     let mut sides = Vec::new();
-
-    let mut index = 0;
-    while index < records.len() {
-        let record = records[index];
-        index += 1;
-        if record.len() < 4 || !record.is_char_boundary(3) {
+    let mut records = status.split_terminator('\0');
+    while let Some(record) = records.next() {
+        if let Some(path) = record.strip_prefix("? ") {
+            sides.push(Side {
+                path: path.into(),
+                old_path: None,
+                status: ChangeStatus::Untracked,
+                staged: false,
+                baseline: Some("untracked".into()),
+            });
             continue;
         }
-
-        let bytes = record.as_bytes();
-        let index_code = bytes[0];
-        let work_tree_code = bytes[1];
-        let file_path = &record[3..];
-
-        let mut old_path = None;
-        if matches!(index_code, b'R' | b'C') || matches!(work_tree_code, b'R' | b'C') {
-            if index >= records.len() {
+        if record.starts_with("u ") {
+            if let Some(path) = record.splitn(11, ' ').nth(10) {
+                sides.push(Side { path: path.into(), old_path: None, status: ChangeStatus::Modified, staged: false, baseline: None });
+            }
+            continue;
+        }
+        let renamed = record.starts_with("2 ");
+        if !renamed && !record.starts_with("1 ") {
+            continue;
+        }
+        let old_path = if renamed { records.next() } else { None };
+        let fields: Vec<_> = record.splitn(if renamed { 10 } else { 9 }, ' ').collect();
+        let (Some(path), Some(codes)) = (fields.get(if renamed { 9 } else { 8 }), fields.get(1)) else {
+            continue;
+        };
+        for (index, code) in codes.bytes().take(2).enumerate() {
+            if code == b'.' {
                 continue;
             }
-            old_path = Some(records[index].to_owned());
-            index += 1;
-        }
-
-        let index_status = if index_code == b'?' {
-            None
-        } else {
-            classify(index_code)
-        };
-
-        if let Some(status) = index_status {
-            sides.push(Side {
-                path: file_path.to_owned(),
-                old_path: old_path.clone(),
-                status,
-                staged: true,
-            });
-        }
-        if let Some(status) = classify(work_tree_code) {
-            sides.push(Side {
-                path: file_path.to_owned(),
-                old_path,
-                status,
-                staged: false,
-            });
+            if let Some(status) = classify(code) {
+                let baseline = (index == 1 && fields[5].starts_with("100"))
+                    .then(|| format!("{} {} {}", fields[4], fields[7], fields[5]));
+                sides.push(Side {
+                    path: (*path).into(),
+                    old_path: old_path.filter(|_| status == ChangeStatus::Renamed).map(str::to_owned),
+                    status,
+                    staged: index == 0,
+                    baseline,
+                });
+            }
         }
     }
 
@@ -250,29 +251,45 @@ fn count_untracked(bytes: &[u8]) -> Counts {
     }
 }
 
-/// One untracked row, read rather than diffed.
-///
-/// A named `async fn` rather than an inline async block: a closure returning a
-/// block that borrows its argument cannot satisfy the higher-ranked bound
-/// `buffered` needs, while an `async fn` call elides the lifetimes cleanly.
-async fn untracked_row(repo: &Repository, side: &Side) -> FileChange {
-    match repo
-        .read_file(Path::new(&side.path), MAX_WORKTREE_FILE_BYTES)
-        .await
-    {
-        Ok(bytes) => to_file_change(side, count_untracked(&bytes), None),
-        // One unreadable path shouldn't blank the whole view — surface it on
-        // its own row instead.
-        Err(error) => to_file_change(
-            side,
-            Counts {
-                additions: 0,
-                deletions: 0,
-                binary: false,
-            },
-            Some(error.message().to_owned()),
-        ),
+/// Read only the unstaged side, with a size bound. Unknown revisions stay in review.
+async fn worktree_row(repo: &Repository, side: &Side, counts: Option<Counts>) -> FileChange {
+    let empty = Counts { additions: 0, deletions: 0, binary: false };
+    let mut row = to_file_change(side, counts.unwrap_or(empty), None);
+    let Some(baseline) = &side.baseline else { return row };
+    if !is_safe_repo_path(&side.path) {
+        return row;
     }
+    let Ok(metadata) = tokio::fs::symlink_metadata(repo.root().join(&side.path)).await else { return row };
+    let untracked = side.status == ChangeStatus::Untracked;
+    let limit = if untracked { MAX_WORKTREE_FILE_BYTES } else { MAX_REVIEW_REVISION_BYTES };
+    if !metadata.is_file() || metadata.len() > limit {
+        return row;
+    }
+    match repo.read_file(Path::new(&side.path), limit).await {
+        Ok(bytes) => {
+            if untracked {
+                row = to_file_change(side, count_untracked(&bytes), None);
+            }
+            if bytes.len() as u64 > MAX_REVIEW_REVISION_BYTES {
+                return row;
+            }
+            let mut hash = Sha256::new();
+            hash.update(format!("review-v1:{:?}\0{}\0{baseline}\0", side.status, side.old_path.as_deref().unwrap_or_default()));
+            // On filesystems that report creation time, even an identical recreation is new.
+            let birth = metadata.created().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+            hash.update(birth.map_or(0, |time| time.as_nanos()).to_be_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                hash.update((metadata.permissions().mode() & 0o111).to_be_bytes());
+            }
+            hash.update(bytes);
+            row.revision = Some(format!("{:x}", hash.finalize()));
+        }
+        Err(error) if side.status == ChangeStatus::Untracked => row.error = Some(error.message().to_owned()),
+        Err(_) => {}
+    }
+    row
 }
 
 /// The patch behind one already-collected row, paired back up with it.
@@ -285,6 +302,7 @@ async fn patch_for<'a>(
         old_path: file.old_path.clone(),
         status: file.status,
         staged: file.staged,
+        baseline: None,
     };
     file_patch(repo, &side).await.map(|patch| (file, patch))
 }
@@ -293,16 +311,15 @@ async fn patch_for<'a>(
 /// unstaged edits to the same path are returned as separate rows, because they
 /// are genuinely two different patches.
 ///
-/// Five git invocations, whatever the size of the change. A tracked path that
-/// `git status` lists but neither `--numstat` mentions — a mode change and
-/// nothing else — has no patch to show and is left out, as it always was.
+/// Five git invocations, whatever the size of the change, plus bounded reads
+/// of changed working-tree files to identify the exact revisions.
 pub async fn get_diff(repo: &Repository) -> Result<RepoDiff, AppError> {
     let (branch, head, status, unstaged, staged) = tokio::try_join!(
         repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]),
         repo.git(&["log", "-1", "--pretty=%h %s"]),
         // -uall matters: without it an untracked *directory* collapses into a
         // single "?? dir/" record, and diffing a directory is not a thing.
-        repo.git(&["status", "--porcelain", "-z", "-uall"]),
+        repo.git(&["status", "--porcelain=v2", "-z", "-uall"]),
         repo.git(&["diff", "--numstat", "-z"]),
         repo.git(&["diff", "--cached", "--numstat", "-z", "-M"]),
     )?;
@@ -312,26 +329,21 @@ pub async fn get_diff(repo: &Repository) -> Result<RepoDiff, AppError> {
     let sides = parse_porcelain(&status);
 
     let mut files: Vec<FileChange> = Vec::with_capacity(sides.len());
-    let mut untracked = Vec::new();
+    let mut pending = Vec::new();
+    let empty = Counts { additions: 0, deletions: 0, binary: false };
     for side in &sides {
-        match side.status {
-            ChangeStatus::Untracked => untracked.push(side),
-            _ => {
-                let counted = if side.staged { &staged } else { &unstaged };
-                if let Some(counts) = counted.get(&side.path) {
-                    files.push(to_file_change(side, *counts, None));
-                }
-            }
+        let counted = if side.staged { &staged } else { &unstaged };
+        let counts = counted.get(&side.path).copied();
+        if side.staged || side.status == ChangeStatus::Deleted {
+            files.push(to_file_change(side, counts.unwrap_or(empty), None));
+        } else {
+            pending.push(worktree_row(repo, side, counts));
         }
     }
 
     // The futures are built up front rather than by a closure inside
     // `stream::iter`: a closure mapping a reference to a future it borrows from
     // cannot satisfy the higher-ranked bound, and a plain `Vec` sidesteps it.
-    let mut pending = Vec::with_capacity(untracked.len());
-    for side in untracked {
-        pending.push(untracked_row(repo, side));
-    }
     let read: Vec<FileChange> = stream::iter(pending).buffered(CONCURRENCY).collect().await;
     files.extend(read);
 
@@ -417,7 +429,7 @@ pub async fn stage_file(
         validate_path(old_path)?;
     }
 
-    let mut args = vec!["add", "-A", "--", file_path];
+    let mut args = vec!["--literal-pathspecs", "add", "-A", "--", file_path];
     if let Some(old_path) = old_path {
         if old_path != file_path {
             args.push(old_path);

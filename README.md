@@ -31,6 +31,12 @@ watchexec --restart --watch apps/desktop/src --watch apps/desktop/assets --watch
 
 Drag the file sidebar's right edge to resize it. Double-click the edge to reset its width, or use the sidebar button by the app name to hide or show it. Hover a file's icon to see its full path.
 
+## Review and commit
+
+- **Needs review** shows unstaged changes, including tracked deletions. **Accept** stages a file and removes it from this queue. Find it under **Staged** to inspect or unstage it. Edit the file again and only the new unstaged changes return to the queue.
+- **Ignore this change** hides an eligible change from the queue without staging it. Ignore applies to that exact revision, not the filename; editing it again brings it back. Deletions stay in review until staged. Groq can suggest changes to ignore but never hides them without confirmation. Use **Ignored files…** in the command palette to bring an ignored change back.
+- **Commit staged** commits only what's in the Git index. Choose **Commit all changes…** explicitly to stage and commit everything Git sees, including changes hidden by the review filter.
+
 ## Send review notes to a coding agent
 
 Click a line in a diff, write what you want, and press Return. OnlyDiffs looks for Claude Code, Codex, OpenCode and Antigravity working in the project's folders. If more than one is available, pick one in the composer.
