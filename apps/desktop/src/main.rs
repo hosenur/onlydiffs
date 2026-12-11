@@ -1902,6 +1902,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "known defect: Accept can stage an edit newer than the displayed review"]
+    fn accepting_a_stale_review_does_not_stage_new_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+            assert!(result.status.success(), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+            String::from_utf8(result.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "seed", "--allow-empty"]);
+        let path = root.join("a.txt");
+        std::fs::write(&path, "reviewed\n").unwrap();
+        let place = Place::local(root.to_string_lossy().into_owned());
+        let mut state = State::new(String::new());
+        state.home = false;
+        state.repo = Some(review::load_repo(&place).unwrap());
+        state.selected = Some(0);
+        let mut rt = Runtime::new(state, view::view, WINDOW_SIZE, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let (x, y) = rt.find("accept/unstaged:a.txt").expect("accept in the title bar");
+        std::fs::write(&path, "not reviewed\n").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(poll_until(&mut rt.state, |s| s.accepting.is_none()));
+        assert_ne!(git(&["diff", "--cached", "--", "a.txt"]).lines().last(), Some("+not reviewed"));
+    }
+
+    #[test]
     fn a_deleted_file_is_reviewable_then_staged_and_its_recreation_comes_back() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

@@ -311,15 +311,26 @@ async fn patch_for<'a>(
 /// unstaged edits to the same path are returned as separate rows, because they
 /// are genuinely two different patches.
 ///
-/// Five git invocations, whatever the size of the change, plus bounded reads
+/// Up to four git invocations, whatever the size of the change, plus bounded reads
 /// of changed working-tree files to identify the exact revisions.
 pub async fn get_diff(repo: &Repository) -> Result<RepoDiff, AppError> {
-    let (branch, head, status, unstaged, staged) = tokio::try_join!(
-        repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]),
-        repo.git(&["log", "-1", "--pretty=%h %s"]),
-        // -uall matters: without it an untracked *directory* collapses into a
-        // single "?? dir/" record, and diffing a directory is not a thing.
-        repo.git(&["status", "--porcelain=v2", "-z", "-uall"]),
+    let status_and_head = async {
+        // -uall lists individual untracked files, and --branch reports unborn HEADs.
+        let status = repo.git(&["status", "--porcelain=v2", "--branch", "-z", "-uall"]).await?;
+        let headers = || status.split_terminator('\0').take_while(|record| record.starts_with("# "));
+        let branch = headers()
+            .find_map(|record| record.strip_prefix("# branch.head "))
+            .ok_or_else(|| AppError::Git("Git status did not report a branch.".into()))?;
+        let branch = if branch == "(detached)" { "HEAD" } else { branch }.to_owned();
+        let head = if headers().any(|record| record == "# branch.oid (initial)") {
+            String::new()
+        } else {
+            repo.git(&["log", "-1", "--pretty=%h %s"]).await?.trim().to_owned()
+        };
+        Ok((branch, head, status))
+    };
+    let ((branch, head, status), unstaged, staged) = tokio::try_join!(
+        status_and_head,
         repo.git(&["diff", "--numstat", "-z"]),
         repo.git(&["diff", "--cached", "--numstat", "-z", "-M"]),
     )?;
@@ -351,8 +362,8 @@ pub async fn get_diff(repo: &Repository) -> Result<RepoDiff, AppError> {
 
     Ok(RepoDiff {
         repo_path: repo.root().to_string_lossy().into_owned(),
-        branch: branch.trim().to_owned(),
-        head: head.trim().to_owned(),
+        branch,
+        head,
         files,
     })
 }
@@ -545,6 +556,59 @@ mod tests {
         let counted = count_untracked(&png);
         assert!(counted.binary);
         assert_eq!(counted.additions, 0);
+    }
+
+    #[tear_pbt::test(runs = 200)]
+    fn untracked_counts_match_git() {
+        use tear_pbt::prelude::*;
+
+        let small_files = gen::vec(
+            gen::one_of([
+                gen::constant(b'\n'),
+                gen::constant(0),
+                gen::u8_range(b' '..=b'~'),
+            ]),
+            1..=64,
+        );
+        let binary_boundary = gen::usize_range(7998..=8002).map(|offset| {
+            let mut bytes = vec![b'x'; offset];
+            bytes.extend_from_slice(b"\0\n");
+            bytes
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("sample");
+        property(gen::one_of([small_files, binary_boundary]), |_cx, bytes| {
+            std::fs::write(&file, &bytes).unwrap();
+            let output = std::process::Command::new("git")
+                .current_dir(scratch.path())
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .args([
+                    "-c", "core.attributesFile=/dev/null", "diff", "--no-index",
+                    "--no-ext-diff", "--numstat", "--", "/dev/null", "sample",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{:?}", output.stderr);
+            let numstat = String::from_utf8(output.stdout).unwrap();
+            let (added, rest) = numstat.split_once('\t').unwrap();
+            let (deleted, _) = rest.split_once('\t').unwrap();
+            let expected = if (added, deleted) == ("-", "-") {
+                Counts {
+                    additions: 0,
+                    deletions: 0,
+                    binary: true,
+                }
+            } else {
+                Counts {
+                    additions: added.parse().unwrap(),
+                    deletions: deleted.parse().unwrap(),
+                    binary: false,
+                }
+            };
+            prop_assert_eq!(count_untracked(&bytes), expected);
+        })
+        .failure_dir("none")
+        .check();
     }
 
     #[test]

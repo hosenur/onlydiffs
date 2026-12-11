@@ -54,6 +54,7 @@ pub struct RepoDiff {
     /// The repository root as its own machine writes it, never prefixed with a host.
     pub repo_path: String,
     pub branch: String,
+    /// The short hash and subject, or empty before the first commit.
     pub head: String,
     pub files: Vec<FileChange>,
 }
